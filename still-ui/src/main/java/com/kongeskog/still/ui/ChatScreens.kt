@@ -292,20 +292,10 @@ private fun Bubble(
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         onMessage(item.id)
     }
-    val shape = if (item.outgoing) {
-        RoundedCornerShape(
-            topStart = 12.dp,
-            topEnd = if (item.groupedWithPrev) 4.dp else 12.dp,
-            bottomEnd = if (item.groupedWithNext) 4.dp else 0.dp,
-            bottomStart = 12.dp,
-        )
+    val shape = if (item.outgoing && !item.groupedWithNext) {
+        RoundedCornerShape(12.dp, 12.dp, 0.dp, 12.dp)
     } else {
-        RoundedCornerShape(
-            topStart = if (item.groupedWithPrev) 4.dp else 12.dp,
-            topEnd = 12.dp,
-            bottomEnd = 12.dp,
-            bottomStart = if (item.groupedWithNext) 4.dp else 12.dp,
-        )
+        RoundedCornerShape(12.dp)
     }
     Column(
         Modifier.fillMaxWidth().padding(
