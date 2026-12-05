@@ -77,6 +77,8 @@
     <string name="record_voice_note">Sprachnachricht aufnehmen</string>
     <string name="recording">Aufnahme %1$s</string>
     <string name="refresh">Aktualisieren</string>
+    <string name="refreshing">Wird aktualisiert…</string>
+    <string name="updated_at">Aktualisiert %1$s</string>
     <string name="remove_device">Entfernen: %1$s</string>
     <string name="remove_from_group">Aus Gruppe entfernen</string>
     <string name="reply">Antworten</string>

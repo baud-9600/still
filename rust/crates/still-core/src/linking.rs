@@ -563,6 +563,7 @@ pub async fn list_linked_devices(
         })
         .collect();
     out.sort_by_key(|d| d.id);
+    log::info!("Fetched {} linked device(s)", out.len());
     Ok(out)
 }
 

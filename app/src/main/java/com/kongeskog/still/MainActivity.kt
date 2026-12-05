@@ -706,11 +706,23 @@ class MainActivity : ComponentActivity() {
         var devices by remember { mutableStateOf<List<DeviceRow>?>(null) }
         var deviceStatus by remember { mutableStateOf<String?>(null) }
         var deviceBusy by remember { mutableStateOf(false) }
+        var devicesRefreshing by remember { mutableStateOf(false) }
+        var devicesUpdatedAt by remember { mutableStateOf<String?>(null) }
 
         fun refreshDevices() {
+            if (devicesRefreshing) return
             scope.launch {
-                devices = client.linkedDevices()?.map {
-                    DeviceRow(it.id, it.name, android.text.format.DateFormat.getMediumDateFormat(this@MainActivity).format(Date(it.lastSeen)))
+                devicesRefreshing = true
+                try {
+                    val fetched = client.linkedDevices()?.map {
+                        DeviceRow(it.id, it.name, android.text.format.DateFormat.getMediumDateFormat(this@MainActivity).format(Date(it.lastSeen)))
+                    }
+                    devices = fetched
+                    if (fetched != null) {
+                        devicesUpdatedAt = timeOfDay(System.currentTimeMillis())
+                    }
+                } finally {
+                    devicesRefreshing = false
                 }
             }
         }
@@ -755,6 +767,7 @@ class MainActivity : ComponentActivity() {
                 isMain = account?.deviceId == 1,
                 updateDue = client.updateDue, librariesUpdated = client.librariesUpdated,
                 devices = devices, deviceStatus = deviceStatus, deviceBusy = deviceBusy,
+                devicesRefreshing = devicesRefreshing, devicesUpdatedAt = devicesUpdatedAt,
                 version = packageManager.getPackageInfo(packageName, 0).versionName ?: "",
                 readReceipts = settings.readReceipts, typingIndicators = settings.typingIndicators,
                 notifications = settings.notifications, preview = settings.preview.ordinal,

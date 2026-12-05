@@ -221,6 +221,8 @@ data class SettingsUi(
     val devices: List<DeviceRow>? = null,
     val deviceStatus: String? = null,
     val deviceBusy: Boolean = false,
+    val devicesRefreshing: Boolean = false,
+    val devicesUpdatedAt: String? = null,
     val readReceipts: Boolean, val typingIndicators: Boolean,
     val notifications: Boolean, val preview: Int,
     val enterSends: Boolean, val largeText: Boolean,
@@ -281,10 +283,16 @@ fun SettingsScreen(page: SettingsPage, state: SettingsUi, actions: SettingsActio
                     NavRow(if (state.deviceBusy) stringResource(R.string.linking) else stringResource(R.string.link_a_new_device)) {
                         if (!state.deviceBusy) actions.scanDevice()
                     }
-                    NavRow(stringResource(R.string.refresh)) { actions.refreshDevices() }
+                    ListRow(
+                        if (state.devicesRefreshing) stringResource(R.string.refreshing) else stringResource(R.string.refresh),
+                        state.devicesUpdatedAt?.let { stringResource(R.string.updated_at, it) },
+                    ) {
+                        if (!state.devicesRefreshing) actions.refreshDevices()
+                    }
                     state.deviceStatus?.let { ListRow(stringResource(R.string.last_result), it) }
                     val devices = state.devices
                     when {
+                        devices == null && state.devicesRefreshing -> ListRow(stringResource(R.string.devices), stringResource(R.string.refreshing))
                         devices == null -> ListRow(stringResource(R.string.devices), stringResource(R.string.could_not_be_read))
                         devices.isEmpty() -> ListRow(stringResource(R.string.devices), stringResource(R.string.none))
                         else -> devices.forEach { d ->

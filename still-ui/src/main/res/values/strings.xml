@@ -77,6 +77,8 @@
     <string name="record_voice_note">Record voice note</string>
     <string name="recording">Recording %1$s</string>
     <string name="refresh">Refresh</string>
+    <string name="refreshing">Refreshing…</string>
+    <string name="updated_at">Updated %1$s</string>
     <string name="remove_device">Remove %1$s</string>
     <string name="remove_from_group">Remove from group</string>
     <string name="reply">Reply</string>
