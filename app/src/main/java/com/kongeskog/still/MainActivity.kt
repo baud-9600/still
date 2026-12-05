@@ -5,7 +5,6 @@ import android.os.Bundle
 import com.kongeskog.still.bridge.ConnectionService
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -713,7 +712,6 @@ class MainActivity : ComponentActivity() {
         var devicesRefreshing by remember { mutableStateOf(false) }
         var devicesUpdatedAt by remember { mutableStateOf<String?>(null) }
         var ringtoneSel by remember { mutableStateOf(CallRingtones.current(this@MainActivity)) }
-        var ringtoneError by remember { mutableStateOf<String?>(null) }
         var systemRingtones by remember { mutableStateOf<List<RingtoneOption>>(emptyList()) }
         var ringtonePreview by remember { mutableStateOf<CallRingtones.Handle?>(null) }
 
@@ -732,26 +730,9 @@ class MainActivity : ComponentActivity() {
             onDispose { stopRingtonePreview() }
         }
 
-        val pickRingtoneAudio = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri == null) return@rememberLauncherForActivityResult
-            scope.launch(Dispatchers.IO) {
-                val imported = CallRingtones.importAudioFile(this@MainActivity, uri)
-                withContext(Dispatchers.Main) {
-                    if (imported != null) {
-                        ringtoneError = null
-                        ringtoneSel = CallRingtones.current(this@MainActivity)
-                        playRingtonePreview()
-                    } else {
-                        ringtoneError = getString(com.kongeskog.still.ui.R.string.ringtone_could_not_load)
-                    }
-                }
-            }
-        }
-
         LaunchedEffect(page) {
             if (page == SettingsPage.Ringtone) {
                 ringtoneSel = CallRingtones.current(this@MainActivity)
-                ringtoneError = null
                 if (systemRingtones.isEmpty()) {
                     systemRingtones = withContext(Dispatchers.IO) {
                         CallRingtones.systemRingtones(this@MainActivity)
@@ -795,31 +776,19 @@ class MainActivity : ComponentActivity() {
             override fun preview(choice: Int) = client.update { it.copy(preview = Preview.entries[choice]) }
             override fun ringtoneDefault() {
                 CallRingtones.selectDefault(this@MainActivity)
-                ringtoneError = null
                 ringtoneSel = CallRingtones.current(this@MainActivity)
                 playRingtonePreview()
             }
             override fun ringtoneSilent() {
                 CallRingtones.selectSilent(this@MainActivity)
-                ringtoneError = null
                 ringtoneSel = CallRingtones.current(this@MainActivity)
                 stopRingtonePreview()
             }
             override fun ringtoneSystem(uri: String, title: String) {
                 CallRingtones.selectSystem(this@MainActivity, uri, title)
-                ringtoneError = null
                 ringtoneSel = CallRingtones.current(this@MainActivity)
                 playRingtonePreview()
             }
-            override fun ringtonePickFile() {
-                stopRingtonePreview()
-                try {
-                    pickRingtoneAudio.launch(arrayOf("audio/*"))
-                } catch (_: Throwable) {
-                    ringtoneError = getString(com.kongeskog.still.ui.R.string.ringtone_could_not_load)
-                }
-            }
-            override fun ringtoneReplayCustom() = playRingtonePreview()
             override fun enterSends(on: Boolean) = client.update { it.copy(enterSends = on) }
             override fun largeText(on: Boolean) = client.update { it.copy(largeText = on) }
             override fun checks() = onChecks()
@@ -852,13 +821,11 @@ class MainActivity : ComponentActivity() {
                 notifications = settings.notifications, preview = settings.preview.ordinal,
                 ringtoneLabel = when (ringtoneSel.mode) {
                     CallRingtones.MODE_SILENT -> getString(com.kongeskog.still.ui.R.string.silent)
-                    CallRingtones.MODE_SYSTEM, CallRingtones.MODE_FILE -> ringtoneSel.label ?: getString(com.kongeskog.still.ui.R.string.system_default)
+                    CallRingtones.MODE_SYSTEM -> ringtoneSel.label ?: getString(com.kongeskog.still.ui.R.string.system_default)
                     else -> getString(com.kongeskog.still.ui.R.string.system_default)
                 },
                 ringtoneMode = ringtoneSel.mode,
                 ringtoneUri = ringtoneSel.uri,
-                ringtoneCustomName = if (ringtoneSel.mode == CallRingtones.MODE_FILE) ringtoneSel.label else null,
-                ringtoneError = ringtoneError,
                 systemRingtones = systemRingtones,
                 enterSends = settings.enterSends, largeText = settings.largeText,
             ),

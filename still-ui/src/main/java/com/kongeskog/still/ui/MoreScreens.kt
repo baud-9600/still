@@ -231,8 +231,6 @@ data class SettingsUi(
     val ringtoneLabel: String = "",
     val ringtoneMode: String = "default",
     val ringtoneUri: String? = null,
-    val ringtoneCustomName: String? = null,
-    val ringtoneError: String? = null,
     val systemRingtones: List<RingtoneOption> = emptyList(),
     val enterSends: Boolean, val largeText: Boolean,
 )
@@ -245,8 +243,6 @@ interface SettingsActions {
     fun ringtoneDefault()
     fun ringtoneSilent()
     fun ringtoneSystem(uri: String, title: String)
-    fun ringtonePickFile()
-    fun ringtoneReplayCustom()
     fun enterSends(on: Boolean)
     fun largeText(on: Boolean)
     fun checks()
@@ -341,10 +337,6 @@ fun SettingsScreen(page: SettingsPage, state: SettingsUi, actions: SettingsActio
                 SettingsPage.Ringtone -> {
                     ChoiceRow(stringResource(R.string.system_default), state.ringtoneMode == "default") { actions.ringtoneDefault() }
                     ChoiceRow(stringResource(R.string.silent), state.ringtoneMode == "silent") { actions.ringtoneSilent() }
-                    NavRow(stringResource(R.string.choose_audio_file), state.ringtoneError) { actions.ringtonePickFile() }
-                    if (state.ringtoneMode == "file" && !state.ringtoneCustomName.isNullOrBlank()) {
-                        ChoiceRow(state.ringtoneCustomName, selected = true) { actions.ringtoneReplayCustom() }
-                    }
                     state.systemRingtones.forEach { rt ->
                         ChoiceRow(rt.title, state.ringtoneMode == "system" && state.ringtoneUri == rt.uri) {
                             actions.ringtoneSystem(rt.uri, rt.title)

@@ -119,6 +119,4 @@
     <string name="call_ringtone">Call ringtone</string>
     <string name="system_default">System default</string>
     <string name="silent">Silent</string>
-    <string name="choose_audio_file">Choose audio file</string>
-    <string name="ringtone_could_not_load">Could not load audio file</string>
 </resources>
