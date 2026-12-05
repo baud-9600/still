@@ -116,4 +116,9 @@
     <string name="scan_hint">Point the camera at the code Signal Desktop shows.</string>
     <string name="scan_starting">Starting the camera…</string>
     <string name="scan_unavailable">The camera could not be opened.</string>
+    <string name="call_ringtone">Call ringtone</string>
+    <string name="system_default">System default</string>
+    <string name="silent">Silent</string>
+    <string name="choose_audio_file">Choose audio file</string>
+    <string name="ringtone_could_not_load">Could not load audio file</string>
 </resources>

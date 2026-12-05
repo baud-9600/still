@@ -5,8 +5,6 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.media.Ringtone
-import android.media.RingtoneManager
 import android.media.ToneGenerator
 import android.os.PowerManager
 import android.util.Log
@@ -92,7 +90,7 @@ internal class Calls(
     private val egl: EglBase? by lazy { try { EglBase.create() } catch (t: Throwable) { null } }
     private var peer: Peer? = null
     private var state = CallState()
-    private var ringtone: Ringtone? = null
+    private var ringtone: CallRingtones.Handle? = null
     private var ringback: ToneGenerator? = null
 
     private fun update(change: (CallState) -> CallState) {
@@ -431,15 +429,7 @@ internal class Calls(
 
     private fun startRinging() {
         if (ringtone != null) return
-        try {
-            ringtone = RingtoneManager.getRingtone(context, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))?.apply {
-                audioAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build()
-                isLooping = true
-                play()
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "No ringtone: ${t.javaClass.simpleName}")
-        }
+        ringtone = CallRingtones.play(context, looping = true)
     }
 
     private fun startRingback() {

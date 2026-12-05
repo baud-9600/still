@@ -206,10 +206,13 @@ fun ConfirmScreen(title: String, line: String, action: String, busy: Boolean, er
     }
 }
 
-enum class SettingsPage { Main, Account, Devices, Privacy, Notifications, Chats, About }
+enum class SettingsPage { Main, Account, Devices, Privacy, Notifications, Ringtone, Chats, About }
 
 /** One other device on the account, as the Linked devices screen shows it. */
 data class DeviceRow(val id: Int, val name: String, val lastSeen: String)
+
+/** One built-in phone ringtone listed on the Call ringtone screen. */
+data class RingtoneOption(val title: String, val uri: String)
 
 data class SettingsUi(
     val number: String, val device: String, val connection: String, val version: String,
@@ -225,6 +228,12 @@ data class SettingsUi(
     val devicesUpdatedAt: String? = null,
     val readReceipts: Boolean, val typingIndicators: Boolean,
     val notifications: Boolean, val preview: Int,
+    val ringtoneLabel: String = "",
+    val ringtoneMode: String = "default",
+    val ringtoneUri: String? = null,
+    val ringtoneCustomName: String? = null,
+    val ringtoneError: String? = null,
+    val systemRingtones: List<RingtoneOption> = emptyList(),
     val enterSends: Boolean, val largeText: Boolean,
 )
 
@@ -233,6 +242,11 @@ interface SettingsActions {
     fun typingIndicators(on: Boolean)
     fun notifications(on: Boolean)
     fun preview(choice: Int)
+    fun ringtoneDefault()
+    fun ringtoneSilent()
+    fun ringtoneSystem(uri: String, title: String)
+    fun ringtonePickFile()
+    fun ringtoneReplayCustom()
     fun enterSends(on: Boolean)
     fun largeText(on: Boolean)
     fun checks()
@@ -252,6 +266,7 @@ fun SettingsScreen(page: SettingsPage, state: SettingsUi, actions: SettingsActio
         SettingsPage.Devices -> stringResource(R.string.linked_devices)
         SettingsPage.Privacy -> stringResource(R.string.privacy)
         SettingsPage.Notifications -> stringResource(R.string.notifications)
+        SettingsPage.Ringtone -> stringResource(R.string.call_ringtone)
         SettingsPage.Chats -> stringResource(R.string.chats)
         SettingsPage.About -> stringResource(R.string.about)
     }
@@ -318,8 +333,22 @@ fun SettingsScreen(page: SettingsPage, state: SettingsUi, actions: SettingsActio
                 }
                 SettingsPage.Notifications -> {
                     SwitchRow(stringResource(R.string.notifications), state.notifications, actions::notifications)
+                    NavRow(stringResource(R.string.call_ringtone), state.ringtoneLabel) { onOpen(SettingsPage.Ringtone) }
                     listOf(stringResource(R.string.name_and_message), stringResource(R.string.name_only), stringResource(R.string.no_name_or_message)).forEachIndexed { i, text ->
                         ChoiceRow(text, state.preview == i) { actions.preview(i) }
+                    }
+                }
+                SettingsPage.Ringtone -> {
+                    ChoiceRow(stringResource(R.string.system_default), state.ringtoneMode == "default") { actions.ringtoneDefault() }
+                    ChoiceRow(stringResource(R.string.silent), state.ringtoneMode == "silent") { actions.ringtoneSilent() }
+                    NavRow(stringResource(R.string.choose_audio_file), state.ringtoneError) { actions.ringtonePickFile() }
+                    if (state.ringtoneMode == "file" && !state.ringtoneCustomName.isNullOrBlank()) {
+                        ChoiceRow(state.ringtoneCustomName, selected = true) { actions.ringtoneReplayCustom() }
+                    }
+                    state.systemRingtones.forEach { rt ->
+                        ChoiceRow(rt.title, state.ringtoneMode == "system" && state.ringtoneUri == rt.uri) {
+                            actions.ringtoneSystem(rt.uri, rt.title)
+                        }
                     }
                 }
                 SettingsPage.Chats -> {
