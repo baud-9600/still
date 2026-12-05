@@ -919,10 +919,13 @@ impl StillEngine {
 
     pub fn retry_message(&self, message_id: i64, thread_id: i64) -> Result<()> {
         if let Some(sess) = self.running_session() {
+            log::info!("Retry requested for failed message");
             sess.send_queue
                 .approve_identity_and_retry(message_id, thread_id)?;
             sess.send_notify.notify_one();
             self.events.on_data_changed();
+        } else {
+            log::warn!("Retry requested while session is not running");
         }
         Ok(())
     }

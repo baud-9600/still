@@ -614,6 +614,15 @@ mod tests {
                 .unwrap();
             assert_eq!(group_pt, b"group message via sender key");
 
+            // Active session is reported by `all_device_sessions`; archiving excludes it.
+            assert_eq!(
+                alice.all_device_sessions(bob_addr.name()).unwrap(),
+                vec![DeviceId::new(1).unwrap()]
+            );
+            alice.archive_session(&bob_addr).unwrap();
+            assert!(!alice.has_session(&bob_addr).unwrap());
+            assert!(alice.all_device_sessions(bob_addr.name()).unwrap().is_empty());
+
             cleanup_db(&alice_path);
             cleanup_db(&bob_path);
         });

@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::engine::general_purpose::{STANDARD as BASE64, STANDARD_NO_PAD as BASE64_NO_PAD};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method};
 use libsignal_core::{DeviceId, ServiceId, ServiceIdKind};
@@ -248,6 +248,7 @@ pub async fn fetch_prekey_bundles(
 #[serde(rename_all = "camelCase")]
 struct PreKeyBundleResponseJson {
     identity_key: String,
+    #[serde(default)]
     devices: Vec<PreKeyDeviceJson>,
 }
 
@@ -285,11 +286,16 @@ struct KyberPreKeyJson {
     signature: String,
 }
 
+fn decode_b64_flex(s: &str) -> std::result::Result<Vec<u8>, base64::DecodeError> {
+    BASE64
+        .decode(s)
+        .or_else(|_| BASE64_NO_PAD.decode(s.trim_end_matches('=')))
+}
+
 fn parse_prekey_response(body: &[u8]) -> Result<(IdentityKey, Vec<PreKeyBundle>)> {
     let parsed: PreKeyBundleResponseJson = serde_json::from_slice(body)
         .map_err(|e| SignalError::Transport(format!("parse prekey response: {e}")))?;
-    let id_bytes = BASE64
-        .decode(&parsed.identity_key)
+    let id_bytes = decode_b64_flex(&parsed.identity_key)
         .map_err(|_| SignalError::Crypto("invalid identityKey base64"))?;
     let identity_key = IdentityKey::decode(&id_bytes)?;
 
@@ -303,8 +309,7 @@ fn parse_prekey_response(body: &[u8]) -> Result<(IdentityKey, Vec<PreKeyBundle>)
         };
         let pre_key = match dev.pre_key {
             Some(pk) => {
-                let b = BASE64
-                    .decode(&pk.public_key)
+                let b = decode_b64_flex(&pk.public_key)
                     .map_err(|_| SignalError::Crypto("invalid preKey base64"))?;
                 Some((
                     libsignal_protocol::PreKeyId::from(pk.key_id),
@@ -314,21 +319,17 @@ fn parse_prekey_response(body: &[u8]) -> Result<(IdentityKey, Vec<PreKeyBundle>)
             None => None,
         };
         let spk_pub = libsignal_protocol::PublicKey::deserialize(
-            &BASE64
-                .decode(&dev.signed_pre_key.public_key)
+            &decode_b64_flex(&dev.signed_pre_key.public_key)
                 .map_err(|_| SignalError::Crypto("invalid signedPreKey base64"))?,
         )?;
-        let spk_sig = BASE64
-            .decode(&dev.signed_pre_key.signature)
+        let spk_sig = decode_b64_flex(&dev.signed_pre_key.signature)
             .map_err(|_| SignalError::Crypto("invalid signedPreKey sig base64"))?;
 
         let pq_pub = libsignal_protocol::kem::PublicKey::deserialize(
-            &BASE64
-                .decode(&dev.pq_pre_key.public_key)
+            &decode_b64_flex(&dev.pq_pre_key.public_key)
                 .map_err(|_| SignalError::Crypto("invalid pqPreKey base64"))?,
         )?;
-        let pq_sig = BASE64
-            .decode(&dev.pq_pre_key.signature)
+        let pq_sig = decode_b64_flex(&dev.pq_pre_key.signature)
             .map_err(|_| SignalError::Crypto("invalid pqPreKey sig base64"))?;
 
         let bundle = PreKeyBundle::new(
@@ -390,5 +391,26 @@ fn map_prekey_request_error(err: RequestError<GetPreKeysFailure>) -> SignalError
             status: 401,
         },
         other => SignalError::Transport(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libsignal_protocol::IdentityKeyPair;
+
+    #[test]
+    fn parse_prekey_response_accepts_empty_devices_and_unpadded_base64() {
+        let mut rng = rand::rng();
+        let id = IdentityKeyPair::generate(&mut rng);
+        let unpadded = BASE64_NO_PAD.encode(id.identity_key().serialize());
+        let json = serde_json::json!({
+            "identityKey": unpadded,
+            "devices": []
+        });
+        let (parsed_id, bundles) =
+            parse_prekey_response(json.to_string().as_bytes()).expect("parse empty devices");
+        assert_eq!(parsed_id, *id.identity_key());
+        assert!(bundles.is_empty());
     }
 }

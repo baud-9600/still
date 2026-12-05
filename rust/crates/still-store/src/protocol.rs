@@ -296,21 +296,36 @@ impl SignalProtocolStore {
         Ok(ids)
     }
 
-    /// Returns all active session device IDs (including device 1) for `address_name`.
+    /// Returns all active (non-archived, usable sender chain) session device IDs
+    /// (including device 1) for `address_name`.
     pub fn all_device_sessions(&self, address_name: &str) -> Result<Vec<DeviceId>> {
         let conn = self.lock_store()?;
         let mut stmt = conn.prepare(
-            "SELECT deviceId FROM session WHERE account = ?1 AND address = ?2 ORDER BY deviceId",
+            "SELECT deviceId, record FROM session WHERE account = ?1 AND address = ?2 ORDER BY deviceId",
         )?;
-        let ids = stmt
+        let rows = stmt
             .query_map(params![self.account.as_i32(), address_name], |r| {
-                r.get::<_, u32>(0)
+                Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(ids
-            .into_iter()
-            .filter_map(|d| u8::try_from(d).ok().and_then(|v| DeviceId::new(v).ok()))
-            .collect())
+        let now = std::time::SystemTime::now();
+        let reqs = libsignal_protocol::SessionUsabilityRequirements::empty();
+        let mut active = Vec::with_capacity(rows.len());
+        for (dev_u32, blob) in rows {
+            let Ok(dev_u8) = u8::try_from(dev_u32) else {
+                continue;
+            };
+            let Ok(dev_id) = DeviceId::new(dev_u8) else {
+                continue;
+            };
+            let blob = Zeroizing::new(blob);
+            if let Ok(rec) = SessionRecord::deserialize(&blob)
+                && rec.has_usable_sender_chain(now, reqs).unwrap_or(false)
+            {
+                active.push(dev_id);
+            }
+        }
+        Ok(active)
     }
 
     pub fn has_session(&self, address: &ProtocolAddress) -> Result<bool> {

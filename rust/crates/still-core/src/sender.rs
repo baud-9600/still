@@ -129,11 +129,16 @@ impl SendQueue {
             dao.pending_sends()
         })?;
 
+        if !pending.is_empty() {
+            log::info!("Send queue: draining {} pending message(s)", pending.len());
+        }
+
         for row in pending {
             self.power.hold_wakelock(SEND_WAKELOCK_MS);
             let outcome = self.send_message_row(auth_ws, unauth_ws, &row).await;
             self.power.release_wakelock();
 
+            log::info!("Send queue: outcome={outcome:?}");
             match outcome {
                 SendAttempt::Sent => {
                     self.failures.store(0, Ordering::Relaxed);
@@ -173,7 +178,14 @@ impl SendQueue {
     ) -> SendAttempt {
         let thread = match self.store.with_conn(|conn| ChatDao::new(conn).thread(row.thread_id)) {
             Ok(Some(t)) => t,
-            _ => return SendAttempt::Failed,
+            Ok(None) => {
+                log::warn!("Send failed: missing thread row");
+                return SendAttempt::Failed;
+            }
+            Err(e) => {
+                log::warn!("Send failed: store error reading thread ({e})");
+                return SendAttempt::Failed;
+            }
         };
         let dm = match self.build_text_data_message(auth_ws, row).await {
             Ok(dm) => dm,
@@ -181,10 +193,14 @@ impl SendQueue {
                 self.record_rate_limit(d);
                 return SendAttempt::RetryLater;
             }
-            Err(crate::CoreError::Signal(SignalError::Transport(_))) => {
+            Err(crate::CoreError::Signal(SignalError::Transport(ref msg))) => {
+                log::warn!("Send deferred: attachment/message transport error ({msg})");
                 return SendAttempt::RetryLater;
             }
-            Err(_) => return SendAttempt::Failed,
+            Err(ref e) => {
+                log::warn!("Send failed: build_text_data_message error ({e})");
+                return SendAttempt::Failed;
+            }
         };
         self.deliver(auth_ws, unauth_ws, &thread, dm, None, None, &[])
             .await
@@ -279,10 +295,14 @@ impl SendQueue {
                 .flatten()
         }) {
             Some(a) => a,
-            None => return SendAttempt::Failed,
+            None => {
+                log::warn!("Send failed: thread recipient has no ACI");
+                return SendAttempt::Failed;
+            }
         };
 
         let Some(target_aci) = parse_aci(Some(&recipient_aci), None) else {
+            log::warn!("Send failed: recipient ACI could not be parsed");
             return SendAttempt::Failed;
         };
 
@@ -1060,7 +1080,10 @@ impl SendQueue {
                 .all_device_sessions(&target_str)
             {
                 Ok(d) => d,
-                Err(_) => return SendAttempt::Failed,
+                Err(e) => {
+                    log::warn!("Send failed: session lookup error ({e})");
+                    return SendAttempt::Failed;
+                }
             };
 
             if devices.is_empty() {
@@ -1084,9 +1107,16 @@ impl SendQueue {
                         return SendAttempt::RetryLater;
                     }
                     Err(SessionSetupError::Network) => return SendAttempt::RetryLater,
-                    Err(SessionSetupError::Fatal) => return SendAttempt::Failed,
+                    Err(SessionSetupError::NotFound) => {
+                        log::warn!("Send failed: recipient has no prekeys on server (404)");
+                        return SendAttempt::Failed;
+                    }
+                    Err(SessionSetupError::SessionMissing | SessionSetupError::Fatal) => {
+                        return SendAttempt::Failed;
+                    }
                 }
                 if devices.is_empty() {
+                    log::warn!("Send failed: prekey fetch returned 0 usable devices");
                     return SendAttempt::Failed;
                 }
             }
@@ -1111,7 +1141,11 @@ impl SendQueue {
                         self.remember_pending_identity(&target_str, &key);
                         return SendAttempt::Failed;
                     }
-                    Err(_) => return SendAttempt::Failed,
+                    Err(SessionSetupError::SessionMissing) => continue,
+                    Err(err) => {
+                        log::warn!("Sealed encrypt failed: {}", setup_err_kind(&err));
+                        return SendAttempt::Failed;
+                    }
                 }
             } else {
                 match self.encrypt_unsealed_for_devices(&target_str, &devices, &padded) {
@@ -1130,7 +1164,11 @@ impl SendQueue {
                         self.remember_pending_identity(&target_str, &key);
                         return SendAttempt::Failed;
                     }
-                    Err(_) => return SendAttempt::Failed,
+                    Err(SessionSetupError::SessionMissing) => continue,
+                    Err(err) => {
+                        log::warn!("Unsealed encrypt failed: {}", setup_err_kind(&err));
+                        return SendAttempt::Failed;
+                    }
                 }
             };
 
@@ -1138,10 +1176,17 @@ impl SendQueue {
                 SendApiOutcome::Accepted => return SendAttempt::Sent,
                 SendApiOutcome::SealedUnauthorized => {
                     // Retry unsealed over the authenticated socket.
+                    log::info!("Sealed sender rejected (401); retrying unsealed");
                     try_sealed = None;
                     continue;
                 }
                 SendApiOutcome::MismatchedDevices(mismatch) => {
+                    log::info!(
+                        "Device mismatch on 1:1 send: missing={}, extra={}, stale={}",
+                        mismatch.missing_devices.len(),
+                        mismatch.extra_devices.len(),
+                        mismatch.stale_devices.len(),
+                    );
                     if let Err(err) = self
                         .reconcile_devices(
                             auth_ws,
@@ -1162,7 +1207,13 @@ impl SendQueue {
                                 return SendAttempt::RetryLater;
                             }
                             SessionSetupError::Network => return SendAttempt::RetryLater,
-                            SessionSetupError::Fatal => return SendAttempt::Failed,
+                            other => {
+                                log::warn!(
+                                    "Device reconciliation failed: {}",
+                                    setup_err_kind(&other)
+                                );
+                                return SendAttempt::Failed;
+                            }
                         }
                     }
                     continue;
@@ -1171,10 +1222,17 @@ impl SendQueue {
                     self.record_rate_limit(d);
                     return SendAttempt::RetryLater;
                 }
-                SendApiOutcome::RetryableNetwork(_) => return SendAttempt::RetryLater,
-                SendApiOutcome::NotFound => return SendAttempt::Failed,
+                SendApiOutcome::RetryableNetwork(reason) => {
+                    log::warn!("1:1 send retryable network error: {reason}");
+                    return SendAttempt::RetryLater;
+                }
+                SendApiOutcome::NotFound => {
+                    log::warn!("1:1 send failed: server returned 404 NotFound");
+                    return SendAttempt::Failed;
+                }
             }
         }
+        log::warn!("1:1 send failed: exceeded max device mismatch retries");
         SendAttempt::Failed
     }
 
@@ -1207,15 +1265,30 @@ impl SendQueue {
                             .filter(|d| *d != self.self_device_id)
                             .collect();
                     }
+                    Err(SessionSetupError::NotFound) => {
+                        // Signal's `/v2/keys/{self}/*` excludes the caller's own device and
+                        // returns 404 when no other linked devices exist on the account.
+                        log::info!(
+                            "Sync message: no linked devices on account (404); marking sent locally"
+                        );
+                        return SendAttempt::Sent;
+                    }
                     Err(SessionSetupError::RateLimited(d)) => {
                         self.record_rate_limit(d);
                         return SendAttempt::RetryLater;
                     }
                     Err(SessionSetupError::Network) => return SendAttempt::RetryLater,
-                    Err(_) => return SendAttempt::Failed,
+                    Err(other) => {
+                        log::warn!(
+                            "Sync message failed during session setup: {}",
+                            setup_err_kind(&other)
+                        );
+                        return SendAttempt::Failed;
+                    }
                 }
                 // Primary-only device with no linked peers: Note to Self succeeds locally!
                 if devices.is_empty() {
+                    log::info!("Sync message: 0 linked devices on account; marking sent locally");
                     return SendAttempt::Sent;
                 }
             }
@@ -1223,12 +1296,25 @@ impl SendQueue {
             let batch = match self.encrypt_unsealed_for_devices(&self_str, &devices, &padded)
             {
                 Ok(b) => b,
-                Err(_) => return SendAttempt::Failed,
+                Err(SessionSetupError::SessionMissing) => continue,
+                Err(err) => {
+                    log::warn!("Sync message encrypt failed: {}", setup_err_kind(&err));
+                    return SendAttempt::Failed;
+                }
             };
 
             match send_sync_message(auth_ws, timestamp_ms, &batch, urgent).await {
-                SendApiOutcome::Accepted => return SendAttempt::Sent,
+                SendApiOutcome::Accepted => {
+                    log::info!("Sync message accepted for {} linked device(s)", devices.len());
+                    return SendAttempt::Sent;
+                }
                 SendApiOutcome::MismatchedDevices(mismatch) => {
+                    log::info!(
+                        "Sync message device mismatch: missing={}, extra={}, stale={}",
+                        mismatch.missing_devices.len(),
+                        mismatch.extra_devices.len(),
+                        mismatch.stale_devices.len(),
+                    );
                     if let Err(err) = self
                         .reconcile_devices(auth_ws, None, self_sid, &mismatch, None)
                         .await
@@ -1239,7 +1325,29 @@ impl SendQueue {
                                 return SendAttempt::RetryLater;
                             }
                             SessionSetupError::Network => return SendAttempt::RetryLater,
-                            _ => return SendAttempt::Failed,
+                            other => {
+                                log::warn!(
+                                    "Sync message reconcile failed: {}",
+                                    setup_err_kind(&other)
+                                );
+                                return SendAttempt::Failed;
+                            }
+                        }
+                    }
+                    if mismatch.missing_devices.is_empty() && mismatch.stale_devices.is_empty() {
+                        let remaining: Vec<DeviceId> = self
+                            .store
+                            .protocol_store(AccountKind::Aci)
+                            .all_device_sessions(&self_str)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|d| *d != self.self_device_id)
+                            .collect();
+                        if remaining.is_empty() {
+                            log::info!(
+                                "Sync message: all extra linked devices cleared; marking sent locally"
+                            );
+                            return SendAttempt::Sent;
                         }
                     }
                     continue;
@@ -1248,12 +1356,17 @@ impl SendQueue {
                     self.record_rate_limit(d);
                     return SendAttempt::RetryLater;
                 }
-                SendApiOutcome::RetryableNetwork(_) => return SendAttempt::RetryLater,
+                SendApiOutcome::RetryableNetwork(reason) => {
+                    log::warn!("Sync message retryable network error: {reason}");
+                    return SendAttempt::RetryLater;
+                }
                 SendApiOutcome::NotFound | SendApiOutcome::SealedUnauthorized => {
+                    log::warn!("Sync message rejected by server");
                     return SendAttempt::Failed;
                 }
             }
         }
+        log::warn!("Sync message failed: exceeded max device mismatch retries");
         SendAttempt::Failed
     }
 
@@ -1305,11 +1418,34 @@ impl SendQueue {
             fetch_prekey_bundles(auth_ws, unauth_ws, target, device, access_key)
                 .await
                 .map_err(|e| match e {
-                    SignalError::RateLimited(d) => SessionSetupError::RateLimited(d),
-                    SignalError::Transport(_) | SignalError::Connect(_) => {
+                    SignalError::RateLimited(d) => {
+                        log::warn!("Prekey fetch rate-limited ({}s)", d.as_secs());
+                        SessionSetupError::RateLimited(d)
+                    }
+                    SignalError::HttpStatus { status: 404, .. } => {
+                        log::info!("Prekey fetch returned HTTP 404");
+                        SessionSetupError::NotFound
+                    }
+                    SignalError::HttpStatus { status, .. } => {
+                        log::warn!("Prekey fetch failed with HTTP {status}");
+                        SessionSetupError::Fatal
+                    }
+                    SignalError::Transport(ref msg) | SignalError::Connect(ref msg) => {
+                        log::warn!("Prekey fetch transport error: {msg}");
                         SessionSetupError::Network
                     }
-                    _ => SessionSetupError::Fatal,
+                    SignalError::Crypto(msg) => {
+                        log::warn!("Prekey fetch crypto error: {msg}");
+                        SessionSetupError::Fatal
+                    }
+                    SignalError::Protocol(ref pe) => {
+                        log::warn!("Prekey fetch protocol error: {pe}");
+                        SessionSetupError::Fatal
+                    }
+                    other => {
+                        log::warn!("Prekey fetch failed: {other}");
+                        SessionSetupError::Fatal
+                    }
                 })?;
 
         let local_addr = ProtocolAddress::new(self.self_aci.service_id_string(), self.self_device_id);
@@ -1337,12 +1473,16 @@ impl SendQueue {
             )) {
                 Ok(()) => device_ids.push(dev_id),
                 Err(SignalProtocolError::UntrustedIdentity(_)) => {
+                    log::info!("Session setup held back: untrusted identity");
                     if let Ok(key) = bundle.identity_key() {
                         return Err(SessionSetupError::UntrustedIdentity(*key));
                     }
                     return Err(SessionSetupError::Fatal);
                 }
-                Err(_) => return Err(SessionSetupError::Fatal),
+                Err(e) => {
+                    log::warn!("process_prekey_bundle failed: {e}");
+                    return Err(SessionSetupError::Fatal);
+                }
             }
         }
         Ok(device_ids)
@@ -1362,15 +1502,31 @@ impl SendQueue {
             let _ = proto_store.delete_session(&ProtocolAddress::new(name.clone(), extra));
         }
         for &stale in &mismatch.stale_devices {
-            let _ = proto_store.archive_session(&ProtocolAddress::new(name.clone(), stale));
-            let _ = self
+            let addr = ProtocolAddress::new(name.clone(), stale);
+            let _ = proto_store.archive_session(&addr);
+            match self
                 .establish_sessions(auth_ws, unauth_ws, target, Some(stale), access_key)
-                .await?;
+                .await
+            {
+                Ok(_) => {}
+                Err(SessionSetupError::NotFound) => {
+                    let _ = proto_store.delete_session(&addr);
+                }
+                Err(e) => return Err(e),
+            }
         }
         for &missing in &mismatch.missing_devices {
-            let _ = self
+            let addr = ProtocolAddress::new(name.clone(), missing);
+            match self
                 .establish_sessions(auth_ws, unauth_ws, target, Some(missing), access_key)
-                .await?;
+                .await
+            {
+                Ok(_) => {}
+                Err(SessionSetupError::NotFound) => {
+                    let _ = proto_store.delete_session(&addr);
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -1406,7 +1562,17 @@ impl SendQueue {
                 SystemTime::now(),
                 &mut rng,
             ))
-            .map_err(|_| SessionSetupError::Fatal)?;
+            .map_err(|e| match e {
+                SignalProtocolError::SessionNotFound(_) => {
+                    log::info!("Sealed encrypt saw SessionNotFound; clearing stale session");
+                    let _ = sess_store.delete_session(&dest);
+                    SessionSetupError::SessionMissing
+                }
+                other => {
+                    log::warn!("Sealed encrypt error: {other}");
+                    SessionSetupError::Fatal
+                }
+            })?;
             out.push(sealed_outbound(dev_id, reg_id, ct));
         }
         Ok(out)
@@ -1443,7 +1609,17 @@ impl SendQueue {
                 SystemTime::now(),
                 &mut rng,
             ))
-            .map_err(|_| SessionSetupError::Fatal)?;
+            .map_err(|e| match e {
+                SignalProtocolError::SessionNotFound(_) => {
+                    log::info!("Unsealed encrypt saw SessionNotFound; clearing stale session");
+                    let _ = sess_store.delete_session(&dest);
+                    SessionSetupError::SessionMissing
+                }
+                other => {
+                    log::warn!("Unsealed encrypt error: {other}");
+                    SessionSetupError::Fatal
+                }
+            })?;
             out.push(SingleOutboundUnsealedMessage {
                 device_id: dev_id,
                 registration_id: reg_id,
@@ -1489,7 +1665,20 @@ enum SessionSetupError {
     UntrustedIdentity(IdentityKey),
     RateLimited(Duration),
     Network,
+    NotFound,
+    SessionMissing,
     Fatal,
+}
+
+fn setup_err_kind(err: &SessionSetupError) -> &'static str {
+    match err {
+        SessionSetupError::UntrustedIdentity(_) => "untrusted_identity",
+        SessionSetupError::RateLimited(_) => "rate_limited",
+        SessionSetupError::Network => "network",
+        SessionSetupError::NotFound => "not_found",
+        SessionSetupError::SessionMissing => "session_missing",
+        SessionSetupError::Fatal => "fatal",
+    }
 }
 
 trait CloneDataMessage {
