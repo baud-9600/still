@@ -136,6 +136,10 @@ data class BubbleItem(
     val attachments: List<AttachmentItem> = emptyList(),
     /** A centred line with no bubble: a date, a missed call, a group change. */
     val system: Boolean = false,
+    /** True when this bubble continues a burst from the same sender right above it. */
+    val groupedWithPrev: Boolean = false,
+    /** True when the next bubble continues this same-sender burst right below it. */
+    val groupedWithNext: Boolean = false,
 )
 
 enum class AttachmentType { Photo, Voice, File }
@@ -216,7 +220,7 @@ fun ConversationScreen(
                 },
                 state = list,
                 contentPadding = PaddingValues(12.dp, 12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.Bottom),
+                verticalArrangement = Arrangement.spacedBy(0.dp, Alignment.Bottom),
                 scrollStep = 0,
                 isScrollbarVisible = false,
             ) {
@@ -227,7 +231,15 @@ fun ConversationScreen(
                         }
                     }
                 }
-                items(messages.size, key = { messages[it].id }) { Bubble(messages[it], showSenders, largeText, playing, onMessage, onRetry, onAttachment, dismissKeyboard) }
+                items(messages.size, key = { messages[it].id }) { index ->
+                    val item = messages[index]
+                    val topGap = when {
+                        index == 0 -> 0.dp
+                        item.groupedWithPrev -> 4.dp
+                        else -> 16.dp
+                    }
+                    Bubble(item, showSenders, largeText, playing, topGap, onMessage, onRetry, onAttachment, dismissKeyboard)
+                }
             }
         }
         HorizontalDividerMMD()
@@ -263,13 +275,14 @@ fun ConversationScreen(
 @Composable
 private fun Bubble(
     item: BubbleItem, showSender: Boolean, largeText: Boolean, playing: Long?,
+    topGap: androidx.compose.ui.unit.Dp,
     onMessage: (Long) -> Unit, onRetry: (Long) -> Unit, onAttachment: (Long) -> Unit,
     onDismissKeyboard: () -> Unit,
 ) {
     val style = if (largeText) MaterialTheme.typography.titleLarge.copy(lineHeight = 30.sp, fontWeight = FontWeight.Normal)
     else MaterialTheme.typography.bodyLarge.copy(lineHeight = 25.sp, letterSpacing = 0.2.sp)
     if (item.system) {
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxWidth().padding(top = topGap), contentAlignment = Alignment.Center) {
             TextMMD(item.body, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
         }
         return
@@ -279,12 +292,30 @@ private fun Bubble(
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         onMessage(item.id)
     }
-    val shape = if (item.outgoing) RoundedCornerShape(12.dp, 12.dp, 0.dp, 12.dp) else RoundedCornerShape(12.dp)
+    val shape = if (item.outgoing) {
+        RoundedCornerShape(
+            topStart = 12.dp,
+            topEnd = if (item.groupedWithPrev) 4.dp else 12.dp,
+            bottomEnd = if (item.groupedWithNext) 4.dp else 0.dp,
+            bottomStart = 12.dp,
+        )
+    } else {
+        RoundedCornerShape(
+            topStart = if (item.groupedWithPrev) 4.dp else 12.dp,
+            topEnd = 12.dp,
+            bottomEnd = 12.dp,
+            bottomStart = if (item.groupedWithNext) 4.dp else 12.dp,
+        )
+    }
     Column(
-        Modifier.fillMaxWidth().padding(start = if (item.outgoing) 30.dp else 0.dp, end = if (item.outgoing) 0.dp else 30.dp),
+        Modifier.fillMaxWidth().padding(
+            top = topGap,
+            start = if (item.outgoing) 30.dp else 0.dp,
+            end = if (item.outgoing) 0.dp else 30.dp,
+        ),
         horizontalAlignment = if (item.outgoing) Alignment.End else Alignment.Start,
     ) {
-        if (showSender && !item.outgoing && item.sender != null) {
+        if (showSender && !item.outgoing && item.sender != null && !item.groupedWithPrev) {
             TextMMD(item.sender, Modifier.padding(start = 4.dp, bottom = 4.dp), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
         }
         // Direction is carried by border weight and corner, never by fill.
@@ -334,13 +365,15 @@ private fun Bubble(
                 TextMMD(item.reactions, style = MaterialTheme.typography.bodyMedium)
             }
         }
-        Spacer(Modifier.height(4.dp))
-        if (item.failed) {
-            Box(Modifier.height(48.dp).clickable { onRetry(item.id) }.padding(horizontal = 4.dp), contentAlignment = Alignment.CenterStart) {
-                TextMMD(item.footer, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+        if (item.footer.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            if (item.failed) {
+                Box(Modifier.height(48.dp).clickable { onRetry(item.id) }.padding(horizontal = 4.dp), contentAlignment = Alignment.CenterStart) {
+                    TextMMD(item.footer, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                TextMMD(item.footer, Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.bodySmall)
             }
-        } else {
-            TextMMD(item.footer, Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.bodySmall)
         }
     }
 }

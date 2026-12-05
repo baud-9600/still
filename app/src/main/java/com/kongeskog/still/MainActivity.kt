@@ -504,10 +504,23 @@ class MainActivity : ComponentActivity() {
         ConversationScreen(
             title = current.title,
             label = label,
-            messages = remember(messages) {
+            messages = remember(messages, current.isGroup) {
+                val burstWindowMs = 3 * 60_000L
+                fun sameBurst(a: com.kongeskog.still.bridge.ChatMessage, b: com.kongeskog.still.bridge.ChatMessage): Boolean {
+                    if (a.isEvent || b.isEvent) return false
+                    if (a.outgoing != b.outgoing) return false
+                    if (!a.outgoing) {
+                        if (current.isGroup && (a.sender == null || a.sender != b.sender)) return false
+                        if (!current.isGroup && a.sender != b.sender) return false
+                    }
+                    if (dayLabel(a.sentAt) != dayLabel(b.sentAt)) return false
+                    val gap = b.sentAt - a.sentAt
+                    return gap in 0L..burstWindowMs
+                }
                 val items = ArrayList<BubbleItem>(messages.size + 8)
                 var day = ""
-                for (m in messages) {
+                for (i in messages.indices) {
+                    val m = messages[i]
                     // A line with the date wherever the day changes.
                     val date = dayLabel(m.sentAt)
                     if (date != day) {
@@ -518,10 +531,17 @@ class MainActivity : ComponentActivity() {
                         items += BubbleItem(m.id, false, null, listOfNotNull(m.sender, m.body).joinToString(": ").takeIf { m.body.startsWith("Group") } ?: m.body, "", system = true)
                         continue
                     }
+                    val groupedWithPrev = i > 0 && sameBurst(messages[i - 1], m)
+                    val groupedWithNext = i + 1 < messages.size && sameBurst(m, messages[i + 1])
                     val failed = m.outgoing && m.status == MessageStatus.Failed
+                    val showFooter = !groupedWithNext || failed || m.edited
                     items += BubbleItem(
                         m.id, m.outgoing, m.sender, m.body,
-                        footer = if (failed) getString(R.string.app_not_sent_tap_to_retry) else (if (m.edited) getString(R.string.app_edited) else "") + timeOfDay(m.sentAt) + if (m.outgoing) mark(m.status) else "",
+                        footer = when {
+                            failed -> getString(R.string.app_not_sent_tap_to_retry)
+                            showFooter -> (if (m.edited) getString(R.string.app_edited) else "") + timeOfDay(m.sentAt) + if (m.outgoing) mark(m.status) else ""
+                            else -> ""
+                        },
                         failed = failed, quote = m.quote, reactions = m.reactions,
                         attachments = m.attachments.map {
                             val waiting = if (it.path == null) getString(R.string.tap_to_load) else ""
@@ -531,6 +551,8 @@ class MainActivity : ComponentActivity() {
                                 AttachmentKind.File -> AttachmentItem(it.id, AttachmentType.File, it.path, it.name)
                             }
                         },
+                        groupedWithPrev = groupedWithPrev,
+                        groupedWithNext = groupedWithNext,
                     )
                 }
                 items
