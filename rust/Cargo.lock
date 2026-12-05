@@ -3291,11 +3291,20 @@ dependencies = [
 name = "still-store"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm-siv",
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
  "hex",
+ "hkdf",
+ "libsignal-account-keys",
+ "libsignal-protocol",
  "rand 0.9.5",
  "rusqlite",
+ "sha2",
  "still-sqlite3mc",
  "thiserror 2.0.21",
+ "uuid",
  "zeroize",
 ]
 

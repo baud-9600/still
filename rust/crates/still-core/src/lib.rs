@@ -46,13 +46,17 @@ pub fn run_self_check(db_path: impl AsRef<Path>, raw_key: &[u8]) -> Result<CoreD
 
     let (sqlite_version, codec_version, db_roundtrip_ok) = {
         let store = EncryptedStore::open(db_path, &*key)?;
-        store.ensure_key_value_table()?;
         store.put_kv("still.rust.phase0", "ok")?;
         let val = store.get_kv("still.rust.phase0")?;
+        let att_path = db_path.with_extension("stla.check");
+        let vault = store.attachment_vault();
+        vault.write_encrypted(&att_path, b"still-vault-ok")?;
+        let decrypted = vault.read_decrypted(&att_path)?;
+        let _ = std::fs::remove_file(&att_path);
         (
             store.sqlite_version()?,
             store.codec_version()?,
-            val.as_deref() == Some("ok"),
+            val.as_deref() == Some("ok") && decrypted.as_slice() == b"still-vault-ok",
         )
     };
 

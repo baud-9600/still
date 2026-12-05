@@ -7,6 +7,7 @@ local.properties
 *.apk
 tools/link-code.html
 rust/target/
+rust/**/target/
 rust/crates/still-ffi/dist/
 signal-bridge/src/main/jniLibs/
 signal-bridge/src/main/rust-gen/
