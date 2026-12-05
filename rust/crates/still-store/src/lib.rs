@@ -183,11 +183,21 @@ fn apply_pq_symmetric_key(conn: &Connection, raw_key: &[u8; DB_KEY_LEN]) -> Resu
     Ok(())
 }
 
+/// Returns `true` if `path` exists and begins with the standard plaintext SQLite 3 magic header.
+pub fn is_plaintext_sqlite(path: impl AsRef<Path>) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    std::io::Read::read_exact(&mut f, &mut header).is_ok() && &header == b"SQLite format 3\0"
+}
+
 /// Migrates a plaintext Room v12 SQLite database at `plaintext_path` into a new encrypted database
 /// at `encrypted_path` using AES-256 + HMAC-SHA512 (`sqlite3mc` `PRAGMA rekey` on a consistent copy).
 ///
 /// The original plaintext database is opened strictly read-only and is never modified or deleted;
-/// callers verify the new encrypted database before swapping files.
+/// the encrypted copy is built in a sibling `.migrating` file, verified, and atomically renamed
+/// into `encrypted_path` so an interrupted migration never leaves a corrupt target.
 pub fn migrate_plaintext_to_encrypted(
     plaintext_path: impl AsRef<Path>,
     encrypted_path: impl AsRef<Path>,
@@ -200,17 +210,27 @@ pub fn migrate_plaintext_to_encrypted(
 
     let plaintext_path = plaintext_path.as_ref();
     let encrypted_path = encrypted_path.as_ref();
+    if let Some(parent) = encrypted_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let tmp_path = encrypted_path.with_extension("db.migrating");
+    let _ = std::fs::remove_file(&tmp_path);
+    let _ = std::fs::remove_file(format!("{}-wal", tmp_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", tmp_path.display()));
 
     // Create a consistent, WAL-consolidated copy while keeping the original strictly read-only.
     {
         let src = Connection::open_with_flags(plaintext_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut copy = Connection::open(encrypted_path)?;
+        let mut copy = Connection::open(&tmp_path)?;
         let backup = rusqlite::backup::Backup::new(&src, &mut copy)?;
         backup.step(-1)?;
     }
 
     // Encrypt the copy in place with SQLCipher v4 (AES-256-CBC + HMAC-SHA512).
-    let conn = Connection::open(encrypted_path)?;
+    let conn = Connection::open(&tmp_path)?;
     let mut key_copy = Zeroizing::new([0u8; DB_KEY_LEN]);
     key_copy.copy_from_slice(raw_key);
     let hex_key = Zeroizing::new(hex::encode(*key_copy));
@@ -228,8 +248,19 @@ pub fn migrate_plaintext_to_encrypted(
     conn.execute_batch(rekey.as_str())?;
     drop(conn);
 
-    // Re-open and validate both encryption and v12 schema.
-    let _verified = StillStore::open(encrypted_path, raw_key)?;
+    // Re-open and validate both encryption and v12 schema, then switch back to DELETE journal
+    // before atomic rename so no sibling -wal/-shm files are left behind.
+    {
+        let verified = StillStore::open(&tmp_path, raw_key)?;
+        verified.with_conn(|c| {
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
+            Ok(())
+        })?;
+    }
+    let _ = std::fs::remove_file(format!("{}-wal", tmp_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", tmp_path.display()));
+
+    std::fs::rename(&tmp_path, encrypted_path)?;
     Ok(())
 }
 

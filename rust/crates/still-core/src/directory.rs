@@ -12,14 +12,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use libsignal_core::{Aci, Pni};
 use libsignal_net::chat::ChatConnection;
+use prost::Message as _;
 use still_signal::SignalError;
+use still_signal::cdn::{CdnRemoteId, decrypt_attachment, download_cdn_object};
 use still_signal::cipher::{parse_aci, parse_pni};
 use still_signal::directory::{
-    DecryptedGroupState, StorageKey, build_groups_v2_auth_header, fetch_group_auth_credentials,
-    fetch_group_state, fetch_profile_name, fetch_storage_auth, fetch_storage_manifest,
-    group_id_b64_from_master_key, read_storage_records, today_redemption_seconds,
+    DecryptedGroupState, GroupCandidate, StorageKey, build_add_members_actions,
+    build_groups_v2_auth_header, build_modify_timer_actions, build_modify_title_actions,
+    build_new_group, build_remove_members_actions, fetch_group_auth_credentials, fetch_group_state,
+    fetch_profile_credential, fetch_profile_name, fetch_storage_auth, fetch_storage_manifest,
+    group_id_b64_from_master_key, parse_device_contacts_stream, patch_group, put_new_group,
+    read_storage_records, today_redemption_seconds,
 };
-use still_signal::proto::signalservice::{StorageRecord, account_record, storage_record};
+use still_signal::proto::groups as gp;
+use still_signal::proto::signalservice::{
+    AttachmentPointer, StorageRecord, account_record, attachment_pointer, storage_record,
+};
 use still_signal::transport::SignalTransport;
 use still_store::StillStore;
 use still_store::account::{AccountDao, keys};
@@ -28,8 +36,12 @@ use tokio::sync::Mutex;
 use zkgroup::auth::AuthCredentialWithPniResponse;
 use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 
+use crate::sender::SendQueue;
 use crate::{CoreError, Result};
 
+const CONTACTS_REQUESTED_AT_KEY: &str = "contacts.requested_at";
+const CONTACTS_MAX_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
+const MAX_CONTACTS_SIZE: usize = 50 * 1024 * 1024;
 const PROFILE_MAX_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
 const STORAGE_CHECK_EVERY_MS: i64 = 6 * 3600 * 1000;
 // ManifestRecord.Identifier.Type
@@ -244,6 +256,300 @@ impl Directory {
         apply_group_state(&self.store, thread.id, &self_aci.service_id_string(), &state)?;
         log::info!("Fetched group state ({member_count} members)");
         Ok(())
+    }
+
+    /// Requests a contacts sync from the primary device (at most once per week, linked devices only).
+    pub async fn request_contacts_if_due(
+        &self,
+        send_queue: &SendQueue,
+        auth_ws: &ChatConnection,
+    ) -> Result<()> {
+        let (device_id, last) = self.store.with_conn(|conn| {
+            let acct = AccountDao::new(conn);
+            Ok((
+                acct.device_id()?,
+                acct.get_i64(CONTACTS_REQUESTED_AT_KEY)?.unwrap_or(0),
+            ))
+        })?;
+        if device_id <= 1 || now_millis().saturating_sub(last) < CONTACTS_MAX_AGE_MS {
+            return Ok(());
+        }
+        if send_queue.send_contacts_sync_request(auth_ws).await {
+            self.store.with_conn(|conn| {
+                AccountDao::new(conn).put_i64(CONTACTS_REQUESTED_AT_KEY, now_millis())
+            })?;
+            log::info!("Requested contacts sync from primary device");
+        }
+        Ok(())
+    }
+
+    /// Downloads, decrypts, and imports a `SyncMessage.Contacts` attachment into `recipient`.
+    pub async fn import_contacts_attachment(&self, pointer_proto: &[u8]) -> Result<usize> {
+        let pointer = AttachmentPointer::decode(pointer_proto).map_err(SignalError::from)?;
+        let remote_id = match pointer.attachment_identifier.as_ref() {
+            Some(attachment_pointer::AttachmentIdentifier::CdnId(id)) => CdnRemoteId::Numeric(*id),
+            Some(attachment_pointer::AttachmentIdentifier::CdnKey(key)) => {
+                CdnRemoteId::StringKey(key.clone())
+            }
+            None => return Ok(0),
+        };
+        let cdn_number = pointer.cdn_number.unwrap_or(0);
+        let key_material = pointer
+            .key
+            .as_deref()
+            .ok_or(SignalError::Crypto("contacts pointer missing key"))?;
+        let digest = pointer
+            .digest
+            .as_deref()
+            .ok_or(SignalError::Crypto("contacts pointer missing digest"))?;
+        let ciphertext = download_cdn_object(
+            &self.transport,
+            cdn_number,
+            &remote_id,
+            MAX_CONTACTS_SIZE,
+        )
+        .await?;
+        let plaintext = decrypt_attachment(
+            &ciphertext,
+            key_material,
+            digest,
+            pointer.size.map(|s| s as usize),
+        )?;
+        let contacts = parse_device_contacts_stream(&plaintext)?;
+        let mut count = 0usize;
+        self.store.transaction(|conn| {
+            let dao = ChatDao::new(conn);
+            for c in &contacts {
+                let Some(aci) = parse_aci(c.aci.as_deref(), c.aci_binary.as_deref()) else {
+                    continue;
+                };
+                let id = upsert_recipient(&dao, &aci.service_id_string(), c.number.as_deref())?;
+                if let Some(name) = c.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    dao.set_recipient_name(id, Some(name))?;
+                }
+                count += 1;
+            }
+            Ok(())
+        })?;
+        log::info!("Imported {count} contacts from primary sync");
+        Ok(count)
+    }
+
+    /// Creates a new Groups v2 group on Signal's server, stores its thread locally, and returns `thread_id`.
+    pub async fn create_group(
+        &self,
+        auth_ws: &ChatConnection,
+        name: &str,
+        contact_ids: &[i64],
+    ) -> Result<i64> {
+        let (self_aci, self_pni, own_pk) = self.self_group_creds()?;
+        let own_cred = fetch_profile_credential(auth_ws, self_aci, own_pk).await?;
+        let creator = GroupCandidate {
+            aci: self_aci,
+            credential: Some(own_cred),
+        };
+        let mut members = Vec::with_capacity(contact_ids.len());
+        for &cid in contact_ids {
+            if let Some(cand) = self.candidate_for(auth_ws, cid).await {
+                members.push(cand);
+            }
+        }
+
+        let mut randomness = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut randomness);
+        let params = GroupSecretParams::generate(randomness);
+        let group = build_new_group(&params, name, &creator, &members, 0)?;
+        let auth = self
+            .group_authorization(auth_ws, self_aci, self_pni, &params)
+            .await?;
+        put_new_group(&self.transport, &auth, &group).await?;
+
+        let master_key_bytes = zkgroup::serialize(&params.get_master_key());
+        let master_key: [u8; 32] = master_key_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| SignalError::Crypto("master key length"))?;
+        let group_id = group_id_b64_from_master_key(master_key);
+        let thread_id = self.store.with_conn(|conn| {
+            ChatDao::new(conn).insert_thread(&ThreadRow {
+                id: 0,
+                recipient_id: None,
+                group_id: Some(group_id),
+                group_master_key: Some(master_key.to_vec()),
+                title: Some(name.to_owned()),
+                last_message_at: 0,
+                snippet: None,
+                unread: 0,
+                expire_timer: 0,
+                group_revision: -1,
+                can_edit: true,
+                muted: false,
+                pinned: false,
+                blocked: false,
+                archived: false,
+            })
+        })?;
+        if let Some(thread) = self.store.with_conn(|c| ChatDao::new(c).thread(thread_id))? {
+            let _ = self.fetch_group(auth_ws, &thread, self_aci, self_pni).await;
+        }
+        log::info!("Created group v2");
+        Ok(thread_id)
+    }
+
+    /// Renames a Groups v2 group and returns `(signed_change_bytes, former_member_acis)`.
+    pub async fn change_group_title(
+        &self,
+        auth_ws: &ChatConnection,
+        thread_id: i64,
+        title: &str,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        let title = title.to_owned();
+        self.patch_group_with(auth_ws, thread_id, move |params, version, _| {
+            Ok(build_modify_title_actions(params, version, &title))
+        })
+        .await
+    }
+
+    /// Updates a Groups v2 disappearing-messages timer and returns `(signed_change_bytes, former_member_acis)`.
+    pub async fn change_group_timer(
+        &self,
+        auth_ws: &ChatConnection,
+        thread_id: i64,
+        seconds: u32,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        self.patch_group_with(auth_ws, thread_id, move |params, version, _| {
+            Ok(build_modify_timer_actions(params, version, seconds))
+        })
+        .await
+    }
+
+    /// Adds or invites a contact to a Groups v2 group and returns `(signed_change_bytes, former_member_acis)`.
+    pub async fn add_group_member(
+        &self,
+        auth_ws: &ChatConnection,
+        thread_id: i64,
+        contact_id: i64,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        let candidate = self
+            .candidate_for(auth_ws, contact_id)
+            .await
+            .ok_or(SignalError::Config("contact has no ACI"))?;
+        self.patch_group_with(auth_ws, thread_id, move |params, version, self_aci| {
+            build_add_members_actions(params, version, self_aci, &[candidate])
+        })
+        .await
+    }
+
+    /// Removes a member from a Groups v2 group and returns `(signed_change_bytes, former_member_acis)`.
+    pub async fn remove_group_member(
+        &self,
+        auth_ws: &ChatConnection,
+        thread_id: i64,
+        member_id: i64,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        let aci_str = self
+            .store
+            .with_conn(|conn| Ok(ChatDao::new(conn).recipient(member_id)?.and_then(|r| r.aci)))?
+            .ok_or(SignalError::Config("member has no ACI"))?;
+        let aci = parse_aci(Some(&aci_str), None)
+            .ok_or(SignalError::Config("invalid member ACI"))?;
+        self.patch_group_with(auth_ws, thread_id, move |params, version, _| {
+            Ok(build_remove_members_actions(params, version, &[aci]))
+        })
+        .await
+    }
+
+    /// Leaves a Groups v2 group and returns `(signed_change_bytes, former_member_acis)`.
+    pub async fn leave_group(
+        &self,
+        auth_ws: &ChatConnection,
+        thread_id: i64,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        let res = self
+            .patch_group_with(auth_ws, thread_id, move |params, version, self_aci| {
+                Ok(build_remove_members_actions(params, version, &[self_aci]))
+            })
+            .await?;
+        self.store
+            .with_conn(|conn| ChatDao::new(conn).set_group_members(thread_id, &[]))?;
+        Ok(res)
+    }
+
+    async fn patch_group_with<F>(
+        &self,
+        auth_ws: &ChatConnection,
+        thread_id: i64,
+        build: F,
+    ) -> Result<(Vec<u8>, Vec<String>)>
+    where
+        F: FnOnce(&GroupSecretParams, u32, Aci) -> still_signal::Result<gp::group_change::Actions>,
+    {
+        let (self_aci, self_pni, _) = self.self_group_creds()?;
+        if let Some(t) = self.store.with_conn(|c| ChatDao::new(c).thread(thread_id))? {
+            let _ = self.fetch_group(auth_ws, &t, self_aci, self_pni).await;
+        }
+        let (thread, former_members) = self.store.with_conn(|conn| {
+            let dao = ChatDao::new(conn);
+            Ok((dao.thread(thread_id)?, dao.member_acis(thread_id)?))
+        })?;
+        let thread = thread.ok_or(SignalError::Config("group thread missing"))?;
+        let master_key: [u8; 32] = thread
+            .group_master_key
+            .as_deref()
+            .and_then(|b| b.try_into().ok())
+            .ok_or(SignalError::Config("group missing master key"))?;
+        let params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key));
+        let next_version = (thread.group_revision.max(0) as u32).saturating_add(1);
+        let actions = build(&params, next_version, self_aci)?;
+        let auth = self
+            .group_authorization(auth_ws, self_aci, self_pni, &params)
+            .await?;
+        let signed = patch_group(&self.transport, &auth, &actions).await?;
+        // After leaving, the server returns 403 on fetch; ignore failure.
+        let _ = self.fetch_group(auth_ws, &thread, self_aci, self_pni).await;
+        log::info!("Patched group v2 to revision {next_version}");
+        Ok((signed.encode_to_vec(), former_members))
+    }
+
+    async fn candidate_for(
+        &self,
+        auth_ws: &ChatConnection,
+        recipient_id: i64,
+    ) -> Option<GroupCandidate> {
+        let recipient = self
+            .store
+            .with_conn(|conn| ChatDao::new(conn).recipient(recipient_id))
+            .ok()??;
+        let aci = parse_aci(recipient.aci.as_deref(), None)?;
+        let credential = match recipient
+            .profile_key
+            .as_deref()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        {
+            Some(pk) => fetch_profile_credential(auth_ws, aci, pk).await.ok(),
+            None => None,
+        };
+        Some(GroupCandidate { aci, credential })
+    }
+
+    fn self_group_creds(&self) -> Result<(Aci, Pni, [u8; 32])> {
+        let (aci_s, pni_s, pk_b) = self.store.with_conn(|conn| {
+            let acct = AccountDao::new(conn);
+            Ok((
+                acct.aci()?,
+                acct.pni()?,
+                acct.get_bytes(keys::PROFILE_KEY)?,
+            ))
+        })?;
+        let aci = parse_aci(aci_s.as_deref(), None)
+            .ok_or(SignalError::Config("account missing ACI"))?;
+        let pni = parse_pni(pni_s.as_deref(), None)
+            .ok_or(SignalError::Config("account missing PNI"))?;
+        let pk: [u8; 32] = pk_b
+            .as_deref()
+            .and_then(|b| b.as_slice().try_into().ok())
+            .ok_or(SignalError::Config("account missing profile key"))?;
+        Ok((aci, pni, pk))
     }
 
     async fn group_authorization(

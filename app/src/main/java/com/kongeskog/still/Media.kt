@@ -2,6 +2,7 @@ package com.kongeskog.still
 
 import android.content.Context
 import android.content.Intent
+import android.media.MediaDataSource
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
@@ -11,12 +12,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.FileProvider
 import java.io.File
 
-/** Where files that Still sends or receives live. They are deleted with their message. */
-private fun attachmentsDir(context: Context) = File(context.filesDir, "attachments").apply { mkdirs() }
+/** Ephemeral staging dir for freshly picked/recorded files before Rust vaults & deletes them. */
+private fun outboxDir(context: Context) = File(context.cacheDir, "outbox").apply { mkdirs() }
+
+/** Deletes any temporary decrypted copies handed to external viewer apps. */
+fun clearOpenCache(context: Context) {
+    File(context.cacheDir, "open").deleteRecursively()
+}
 
 class Imported(val path: String, val contentType: String, val name: String?)
 
-/** Copies a picked document into Still's own storage, so it can be sent after the picker's grant ends. */
+/** Copies a picked document into ephemeral staging so Rust can encrypt it into the attachment vault. */
 fun importUri(context: Context, uri: Uri): Imported? = try {
     val resolver = context.contentResolver
     val type = resolver.getType(uri) ?: "application/octet-stream"
@@ -24,16 +30,17 @@ fun importUri(context: Context, uri: Uri): Imported? = try {
         if (it.moveToFirst()) it.getString(0) else null
     }
     val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(type) ?: name?.substringAfterLast('.', "bin") ?: "bin"
-    val target = File(attachmentsDir(context), "out-${System.currentTimeMillis()}.$extension")
+    val target = File(outboxDir(context), "out-${System.currentTimeMillis()}.$extension")
     resolver.openInputStream(uri)?.use { input -> target.outputStream().use { input.copyTo(it) } }
     if (target.length() > 0) Imported(target.path, type, name) else null
 } catch (e: Exception) {
     null
 }
 
-/** Hands a received file to whichever app can show it. Returns false if none can. */
-fun openFile(context: Context, path: String, contentType: String): Boolean = try {
-    val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", File(path))
+/** Hands a received file to whichever app can show it, decrypting `.stla` into ephemeral cache first. */
+fun openFile(context: Context, path: String, contentType: String, materialize: (String) -> File?): Boolean = try {
+    val file = if (path.endsWith(".stla")) materialize(path) ?: return false else File(path)
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
     context.startActivity(
         Intent(Intent.ACTION_VIEW).setDataAndType(uri, contentType).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
     )
@@ -50,7 +57,7 @@ class VoiceRecorder(private val context: Context) {
     val since = mutableStateOf<Long?>(null)
 
     fun start(): Boolean = try {
-        val target = File(attachmentsDir(context), "out-${System.currentTimeMillis()}.m4a")
+        val target = File(outboxDir(context), "out-${System.currentTimeMillis()}.m4a")
         recorder = MediaRecorder(context).apply {
             setAudioSource(MediaRecorder.AudioSource.MIC)
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
@@ -101,19 +108,35 @@ class VoiceRecorder(private val context: Context) {
     }
 }
 
-/** Plays one voice note at a time. */
+/** Plays one voice note at a time, decrypting `.stla` directly in RAM via [MediaDataSource]. */
 class VoicePlayer {
     private var player: MediaPlayer? = null
     /** The attachment that is playing, or null. */
     val playing = mutableStateOf<Long?>(null)
 
-    fun toggle(id: Long, path: String) {
+    fun toggle(id: Long, path: String, readBytes: (String) -> ByteArray?) {
         val wasPlaying = playing.value == id
         stop()
         if (wasPlaying) return
         try {
             player = MediaPlayer().apply {
-                setDataSource(path)
+                if (path.endsWith(".stla")) {
+                    val bytes = readBytes(path) ?: run { stop(); return }
+                    setDataSource(object : MediaDataSource() {
+                        override fun getSize(): Long = bytes.size.toLong()
+                        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                            if (position >= bytes.size) return -1
+                            val count = minOf(size, (bytes.size - position).toInt())
+                            System.arraycopy(bytes, position.toInt(), buffer, offset, count)
+                            return count
+                        }
+                        override fun close() {
+                            bytes.fill(0)
+                        }
+                    })
+                } else {
+                    setDataSource(path)
+                }
                 setOnCompletionListener { stop() }
                 prepare()
                 start()

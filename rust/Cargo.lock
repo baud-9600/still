@@ -3291,6 +3291,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures",
  "hex",
  "http",
  "libsignal-account-keys",
@@ -3301,6 +3302,7 @@ dependencies = [
  "log",
  "prost",
  "rand 0.9.5",
+ "rusqlite",
  "still-signal",
  "still-store",
  "thiserror 2.0.21",
@@ -3315,6 +3317,7 @@ name = "still-ffi"
 version = "0.1.0"
 dependencies = [
  "boltffi",
+ "log",
  "still-core",
  "zeroize",
  "zeroizing-alloc",

@@ -228,6 +228,11 @@ impl EnvelopeProcessor {
         Ok(())
     }
 
+    pub fn clean_up(&self) -> Result<()> {
+        self.store.transaction(|conn| clean_up_orphans(&ChatDao::new(conn)))?;
+        Ok(())
+    }
+
     pub fn note(&self, thread_id: i64, text: &str) -> Result<()> {
         let now = now_millis();
         self.store.transaction(|conn| {

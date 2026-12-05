@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
+futures.workspace = true
 hex.workspace = true
 http.workspace = true
 libsignal-account-keys.workspace = true
@@ -24,3 +25,6 @@ tokio.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 zkgroup.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true

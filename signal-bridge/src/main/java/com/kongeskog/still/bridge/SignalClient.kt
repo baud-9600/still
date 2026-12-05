@@ -1,32 +1,42 @@
 package com.kongeskog.still.bridge
 
 import android.content.Context
-import com.kongeskog.still.bridge.db.StillDatabase
+import android.util.Log
+import com.kongeskog.still.bridge.rust.FfiAttachmentKind
+import com.kongeskog.still.bridge.rust.FfiEventCallback
+import com.kongeskog.still.bridge.rust.FfiIncomingCall
+import com.kongeskog.still.bridge.rust.FfiLinkState
+import com.kongeskog.still.bridge.rust.FfiMessageNotification
+import com.kongeskog.still.bridge.rust.FfiSettings
+import com.kongeskog.still.bridge.rust.FfiThreadSummary
+import com.kongeskog.still.bridge.rust.StillCore
+import com.kongeskog.still.bridge.rust.librariesUpdated as rustLibrariesUpdated
 import kotlinx.coroutines.CoroutineScope
-import org.signal.core.models.ServiceId.ACI
-import org.signal.libsignal.protocol.IdentityKey
-import org.signal.libsignal.protocol.fingerprint.NumericFingerprintGenerator
-import org.signal.storageservice.storage.protos.groups.GroupChange
-import org.whispersystems.signalservice.api.groupsv2.GroupsV2Operations
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import com.kongeskog.still.bridge.db.AttachmentRow
-import com.kongeskog.still.bridge.db.ThreadListRow
-import kotlin.concurrent.thread
+import java.io.File
+import java.time.LocalDate
+import java.time.temporal.ChronoUnit
+
+sealed interface LinkState {
+    data object Connecting : LinkState
+    /** Show [url] as a QR code for the official app to scan. It is replaced when it expires. */
+    data class ShowCode(val url: String) : LinkState
+    data object Registering : LinkState
+    data object Linked : LinkState
+    data class Failed(val reason: String) : LinkState
+}
 
 data class ThreadSummary(
     val id: Long, val title: String, val snippet: String, val time: Long,
@@ -85,15 +95,14 @@ data class ChatAttachment(val id: Long, val kind: AttachmentKind, val path: Stri
 data class AccountInfo(val number: String?, val deviceId: Int)
 
 /**
- * The only door into the Signal layer for the rest of the app. Nothing from
- * `org.whispersystems` or `org.signal` is exposed through it.
+ * The only door into the Signal layer for the rest of the app. Backed entirely by Still's
+ * Rust core (`libstill_ffi.so` over BoltFFI) with post-quantum-safe encrypted SQLite,
+ * encrypted local attachment storage, and `ZeroAlloc` heap scrubbing.
  */
 class SignalClient private constructor(private val context: Context) {
-    init { Logging.install() }
-
-    private val db = StillDatabase.open(context)
-    private val store = AccountStore(db)
-    private val linking = LinkingManager(db, store)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val power = Power(context)
+    private val dbVersion = MutableStateFlow(0L)
 
     private val _account = MutableStateFlow<AccountInfo?>(null)
     /** Null until [load] has run, and while no account is linked. */
@@ -103,86 +112,12 @@ class SignalClient private constructor(private val context: Context) {
     /** A short, user-facing description of the connection to Signal. */
     val connection: StateFlow<String> = _connection
 
-    private val processor by lazy {
-        EnvelopeProcessor(db, store.aci ?: error("Not linked")).apply {
-            // Read on another device: its notification here has done its job.
-            onReadElsewhere = { Notifier.cancel(context, it) }
-        }
-    }
-    private val power = Power(context)
-    private var receiveLoop: ReceiveLoop? = null
-    private var deps: SignalDependencies? = null
-    private var directory: Directory? = null
-    private var sendQueue: SendQueue? = null
-    private var attachments: Attachments? = null
-    private val expiryChanged = Channel<Unit>(Channel.CONFLATED)
-
     private val _settings = MutableStateFlow(Settings())
     val settings: StateFlow<Settings> = _settings
 
-    private fun readSettings() = Settings(
-        readReceipts = (store.string(SendQueue.READ_RECEIPTS) ?: store.string(AccountStore.READ_RECEIPTS)) == "true",
-        typingIndicators = store.string(SendQueue.TYPING) != "false",
-        notifications = store.string(NOTIFICATIONS) != "false",
-        preview = Preview.entries[(store.int(PREVIEW) ?: 0).coerceIn(0, Preview.entries.lastIndex)],
-        enterSends = store.string(ENTER_SENDS) == "true",
-        largeText = store.string(LARGE_TEXT) == "true",
-    )
-
-    /** Saves the settings. */
-    fun update(change: (Settings) -> Settings) {
-        scope.launch(Dispatchers.IO) {
-            val next = change(readSettings())
-            store.putAll(
-                mapOf(
-                    SendQueue.READ_RECEIPTS to next.readReceipts,
-                    SendQueue.TYPING to next.typingIndicators, NOTIFICATIONS to next.notifications,
-                    PREVIEW to next.preview.ordinal, ENTER_SENDS to next.enterSends, LARGE_TEXT to next.largeText,
-                ),
-            )
-            _settings.value = next
-        }
-    }
-
-    /**
-     * Makes Still the account's main device; the Signal app is signed out by the server.
-     * Returns null on success, after which the process must be restarted, or a reason.
-     * Only ever called from the user's own confirmation.
-     */
-    suspend fun becomeMainDevice(): String? = withContext(Dispatchers.IO) {
-        try {
-            PrimaryRegistration(db, store).promote()
-        } catch (e: Exception) {
-            android.util.Log.w("StillRegister", "Registration failed: ${e.javaClass.simpleName}")
-            "Something went wrong. Nothing was changed."
-        }
-    }
-
-    /**
-     * True once this build is old enough that Signal may soon stop accepting it. Shown well
-     * ahead of the cut-off, because after it no messages arrive until Still is updated.
-     */
-    val updateDue: Boolean
-        get() = java.time.temporal.ChronoUnit.DAYS.between(java.time.LocalDate.parse(SignalEnvironment.LIBRARIES_UPDATED), java.time.LocalDate.now()) >= UPDATE_DUE_AFTER_DAYS
-
-    /** The date this build's Signal libraries were brought up to date, as written in the source. */
-    val librariesUpdated: String get() = SignalEnvironment.LIBRARIES_UPDATED
-
-    private var calls: Calls? = null
     private val _call = MutableStateFlow(CallState())
     /** The voice call in progress or ringing; [CallPhase.Idle] when there is none. */
     val call: StateFlow<CallState> = _call
-
-    /** Starts a voice call to the person a conversation is with. The caller must hold the microphone permission. */
-    fun startCall(threadId: Long) { calls?.start(threadId) }
-    fun acceptCall() {
-        // Re-enter the foreground from the visible screen, so the microphone survives the screen going off.
-        ConnectionService.start(context)
-        calls?.accept()
-    }
-    fun endCall() { calls?.hangUp() }
-    fun setCallMuted(muted: Boolean) { calls?.setMuted(muted) }
-    fun setCallSpeaker(on: Boolean) { calls?.setSpeaker(on) }
 
     private val _history = MutableStateFlow<String?>(null)
     /** What the import of earlier messages is doing, or null when it is not running. */
@@ -193,231 +128,12 @@ class SignalClient private constructor(private val context: Context) {
     val typing: StateFlow<Set<Long>> = _typing
     private val typingJobs = HashMap<Long, Job>()
 
-    @Synchronized
-    private fun onTyping(senderAci: String, groupId: ByteArray?, started: Boolean) {
-        val dao = db.chats()
-        val thread = if (groupId != null) dao.threadByGroup(java.util.Base64.getEncoder().encodeToString(groupId))?.id else dao.threadIdByAci(senderAci)
-        thread ?: return
-        typingJobs.remove(thread)?.cancel()
-        if (started) {
-            _typing.value = _typing.value + thread
-            // The sender repeats "started" every ten seconds; silence means they stopped.
-            typingJobs[thread] = scope.launch {
-                delay(15_000)
-                _typing.value = _typing.value - thread
-            }
-        } else {
-            _typing.value = _typing.value - thread
-        }
-    }
+    private val _linkState = MutableStateFlow<LinkState?>(null)
+    /** Progress of the current or last linking attempt; null when none has been started. */
+    val linkState: StateFlow<LinkState?> = _linkState
 
-    /** Reads the stored account and, if linked, starts receiving. Returns true if linked. */
-    suspend fun load(): Boolean = withContext(Dispatchers.IO) {
-        val linked = store.isLinked
-        _account.value = if (linked) AccountInfo(store.number, store.deviceId) else null
-        if (linked) startReceiving()
-        linked
-    }
-
-    @Synchronized
-    private fun startReceiving() {
-        if (receiveLoop != null) return
-        val deps = SignalDependencies(Credentials(store), DataStore(db, store), power).also { deps = it }
-        val directory = Directory(deps, db, store, context.cacheDir).also { directory = it }
-        val queue = SendQueue(deps, db, store, power).also { sendQueue = it }
-        calls = Calls(context, deps, db, store, power, queue::sealed) { _call.value = it }
-        val files = Attachments(deps, db, java.io.File(context.filesDir, "attachments"), context.cacheDir).also { attachments = it }
-        val loop = ReceiveLoop(
-            deps, db, store, processor,
-            onNewMessage = {
-                _typing.value = _typing.value - it.threadId
-                notify(it)
-                directory.refresh()
-            },
-            onState = {
-                _connection.value = it
-                // Anything written while offline goes out now.
-                if (it == "Connected") queue.kick()
-            },
-            onCaughtUp = {
-                directory.refresh()
-                // Keys are topped up and rotated at start and twice a day after: the process can live for weeks.
-                scope.launch(Dispatchers.IO) {
-                    while (true) {
-                        try {
-                            PreKeyManager(deps, db, store).refreshIfNecessary()
-                        } catch (e: Exception) {
-                            android.util.Log.w("StillKeys", "Prekey refresh failed: ${e.javaClass.simpleName}")
-                        }
-                        delay(12 * 3600_000L)
-                    }
-                }
-            },
-            onContacts = directory::importContacts,
-            power = power,
-            onTyping = ::onTyping,
-            onFiled = files::fetchNew,
-            onUndecryptable = queue::requestResend,
-            onDelivered = queue::delivered,
-            onCall = { sender, device, message, age -> calls?.received(sender, device, message, age) },
-            onResendRequest = queue::answerResendRequest,
-        )
-        scope.launch(Dispatchers.IO) { expireLoop() }
-        // Present only right after a link in which the user agreed to transfer history.
-        thread(name = "still-history", isDaemon = true) {
-            HistoryImport(deps, db, store, context.cacheDir) { _history.value = it }.runIfPending()
-            directory.refresh()
-        }
-        _settings.value = readSettings()
-        receiveLoop = loop
-        thread(name = "still-receive", isDaemon = true) {
-            try {
-                loop.run()
-            } catch (t: Throwable) {
-                android.util.Log.e("StillReceive", "Receive loop ended", t)
-                _connection.value = "Not connected"
-            }
-        }
-    }
-
-    /** Conversations, newest first. */
-    fun threads(archived: Boolean = false): Flow<List<ThreadSummary>> = db.chats().threads(archived).map { rows -> rows.map(::summary) }.flowOn(Dispatchers.IO)
-
-    /** How many conversations are archived. */
-    fun archivedCount(): Flow<Int> = db.chats().archivedCount().flowOn(Dispatchers.IO)
-
-    fun setArchived(threadId: Long, archived: Boolean) { scope.launch(Dispatchers.IO) { db.chats().setArchived(threadId, archived) } }
-
-    /** Creates a group with the given contacts and returns its conversation, or null if Signal refused. */
-    suspend fun createGroup(name: String, contactIds: List<Long>): Long? = withContext(Dispatchers.IO) {
-        val thread = directory?.createGroup(name, contactIds) ?: return@withContext null
-        // The members learn of the group from this first, empty message.
-        sendQueue?.announceGroupChange(thread, null, emptyList())
-        thread
-    }
-
-    /** One conversation, including an empty one that is not in the list yet. */
-    fun thread(id: Long): Flow<ThreadSummary?> = db.chats().threadSummary(id).map { it?.let(::summary) }.flowOn(Dispatchers.IO)
-
-    private fun summary(row: ThreadListRow): ThreadSummary {
-        val isSelf = row.aci != null && row.aci == store.aci
-        return ThreadSummary(
-            id = row.id,
-            title = when {
-                row.groupId != null -> row.title ?: "Group"
-                isSelf -> "Note to Self"
-                else -> row.name ?: row.e164 ?: "Unknown contact"
-            },
-            snippet = row.snippet.orEmpty(),
-            time = row.lastMessageAt,
-            unread = row.unread,
-            isGroup = row.groupId != null,
-            isSelf = isSelf,
-            expireTimer = row.expireTimer,
-            canEdit = row.canEdit,
-            muted = row.muted,
-            pinned = row.pinned,
-            blocked = row.blocked,
-            archived = row.archived,
-        )
-    }
-
-    /** Everyone Still has a name for, by name. */
-    fun contacts(): Flow<List<Contact>> = flow {
-        // Built inside the flow: reading our own id touches the database, which must not happen on the main thread.
-        emitAll(db.chats().contacts(store.aci.orEmpty()).map { rows -> rows.map { Contact(it.id, it.name.orEmpty(), it.e164) } })
-    }.flowOn(Dispatchers.IO)
-
-    /** The conversation with a contact, created empty if there is none. */
-    suspend fun threadWith(contactId: Long): Long = withContext(Dispatchers.IO) { processor.threadWith(contactId) }
-
-    /** Names of a group's members, for its header. */
-    suspend fun members(threadId: Long): List<String> = withContext(Dispatchers.IO) {
-        db.chats().members(threadId).map { it.name ?: it.e164 ?: "Unknown" }
-    }
-
-    /** The newest [limit] messages of a conversation, oldest first. */
-    fun messages(threadId: Long, limit: Int = 60): Flow<List<ChatMessage>> =
-        db.chats().messages(threadId, limit).combine(db.chats().attachments(threadId)) { rows, files ->
-            val self = store.aci
-            val byMessage = files.groupBy { it.messageId }
-            rows.map { row ->
-                val attached = byMessage[row.id].orEmpty().map {
-                    val kind = when {
-                        it.voiceNote -> AttachmentKind.Voice
-                        it.contentType.startsWith("image/") -> AttachmentKind.Photo
-                        else -> AttachmentKind.File
-                    }
-                    ChatAttachment(it.id, kind, it.localPath, it.fileName ?: kind.name, it.size, it.contentType)
-                }
-                ChatMessage(
-                    id = row.id,
-                    outgoing = row.senderId == null,
-                    sender = if (row.senderId == null) null else row.senderName ?: row.senderE164 ?: "Unknown",
-                    body = row.body.orEmpty(),
-                    sentAt = row.sentAt,
-                    status = MessageStatus.entries[row.status.coerceIn(0, MessageStatus.entries.lastIndex)],
-                    edited = row.edited,
-                    quote = row.quoteText?.let { "${if (row.quoteAuthorAci == self) "You" else row.quoteAuthorName ?: "Unknown"}: $it" },
-                    reactions = row.reactions,
-                    attachments = attached,
-                    isEvent = row.kind == 1,
-                )
-            }
-        }.flowOn(Dispatchers.IO)
-
-    /** Downloads an attachment that did not come down on its own. */
-    fun download(attachmentId: Long) { attachments?.fetch(attachmentId) }
-
-    /**
-     * Queues a file for a conversation. [path] must be a file Still owns, under its files
-     * directory; it is deleted with the message.
-     */
-    suspend fun sendFile(threadId: Long, path: String, contentType: String, name: String?, voiceNote: Boolean) = withContext(Dispatchers.IO) {
-        processor.outgoing(
-            threadId, null,
-            file = AttachmentRow(messageId = 0, pointer = null, contentType = contentType, fileName = name, size = java.io.File(path).length(), voiceNote = voiceNote, localPath = path),
-        )
-        sendQueue?.kick()
-    }
-
-    /**
-     * Marks a conversation read here and on this account's other devices, and starts the
-     * timer of any disappearing message in it.
-     */
-    suspend fun markRead(threadId: Long) = withContext(Dispatchers.IO) {
-        val unread = db.chats().unreadMessages(threadId)
-        db.runInTransaction {
-            db.chats().markMessagesRead(threadId, System.currentTimeMillis())
-            db.chats().markThreadRead(threadId)
-        }
-        Notifier.cancel(context, threadId)
-        if (unread.isNotEmpty()) {
-            sendQueue?.read(unread)
-            expiryChanged.trySend(Unit)
-        }
-    }
-
-    /** Deletes disappearing messages when their time is up, sleeping until the next one is due. */
-    private suspend fun expireLoop() {
-        val dao = db.chats()
-        while (true) {
-            val now = System.currentTimeMillis()
-            val threads = dao.threadsWithExpired(now)
-            if (threads.isNotEmpty()) {
-                db.runInTransaction {
-                    dao.deleteExpired(now)
-                    processor.cleanUp()
-                    for (id in threads) {
-                        val last = dao.lastMessage(id)
-                        dao.setSnippet(id, last?.body?.take(120) ?: if ((last?.attachmentCount ?: 0) > 0) "Attachment" else "")
-                    }
-                }
-            }
-            val wait = ((dao.nextExpiry() ?: Long.MAX_VALUE) - System.currentTimeMillis()).coerceIn(1_000, 3600_000)
-            withTimeoutOrNull(wait) { expiryChanged.receive() }
-        }
-    }
+    @Volatile private var calls: Calls? = null
+    @Volatile private var coreInstance: StillCore? = null
 
     /**
      * The conversation on screen, or [LIST_VISIBLE] for the list, or null when Still is not
@@ -425,189 +141,404 @@ class SignalClient private constructor(private val context: Context) {
      */
     @Volatile var visibleThread: Long? = null
 
-    private fun notify(message: NewMessage) {
-        val visible = visibleThread
-        if (visible == message.threadId || visible == LIST_VISIBLE) {
-            android.util.Log.i("StillNotify", "New message shown on screen; no notification")
-            return
+    private val eventCallback = object : FfiEventCallback {
+        override fun onConnectionState(label: String) {
+            _connection.value = label
         }
-        val settings = readSettings()
-        android.util.Log.i("StillNotify", "New message: visible=${visible != null} enabled=${settings.notifications}")
-        if (!settings.notifications) return
-        val row = db.chats().threadForNotification(message.threadId) ?: return
-        if (row.muted) return
-        val sender = db.chats().lastSenderName(message.threadId) ?: "Unknown contact"
-        val isGroup = row.groupId != null
-        val title = if (isGroup) row.title ?: "Group" else sender
-        when (settings.preview) {
-            Preview.NameAndMessage -> Notifier.message(context, message.threadId, title, sender, isGroup, message.body, System.currentTimeMillis())
-            Preview.NameOnly -> Notifier.message(context, message.threadId, title, sender, isGroup, "New message", System.currentTimeMillis())
-            Preview.Nothing -> Notifier.message(context, message.threadId, "Still", "Still", false, "New message", System.currentTimeMillis())
+
+        override fun onDataChanged() {
+            dbVersion.update { it + 1 }
         }
+
+        override fun onNewMessage(notification: FfiMessageNotification) {
+            onTyping(notification.threadId, false)
+            val visible = visibleThread
+            if (visible == notification.threadId || visible == LIST_VISIBLE) {
+                Log.i("StillNotify", "New message shown on screen; no notification")
+                return
+            }
+            when (Preview.entries[notification.previewMode.coerceIn(0, Preview.entries.lastIndex)]) {
+                Preview.NameAndMessage -> Notifier.message(
+                    context, notification.threadId, notification.title, notification.sender,
+                    notification.isGroup, notification.body, notification.timeMs,
+                )
+                Preview.NameOnly -> Notifier.message(
+                    context, notification.threadId, notification.title, notification.sender,
+                    notification.isGroup, "New message", notification.timeMs,
+                )
+                Preview.Nothing -> Notifier.message(
+                    context, notification.threadId, "Still", "Still",
+                    false, "New message", notification.timeMs,
+                )
+            }
+        }
+
+        override fun onReadElsewhere(threadId: Long) {
+            Notifier.cancel(context, threadId)
+        }
+
+        override fun onTyping(threadId: Long, started: Boolean) {
+            synchronized(typingJobs) {
+                typingJobs.remove(threadId)?.cancel()
+                if (started) {
+                    _typing.value = _typing.value + threadId
+                    typingJobs[threadId] = scope.launch {
+                        delay(15_000)
+                        _typing.value = _typing.value - threadId
+                    }
+                } else {
+                    _typing.value = _typing.value - threadId
+                }
+            }
+        }
+
+        override fun onHistoryStatus(status: String?) {
+            _history.value = status
+        }
+
+        override fun onLinkState(state: FfiLinkState) {
+            val mapped = when (state) {
+                FfiLinkState.Connecting -> LinkState.Connecting
+                is FfiLinkState.ShowCode -> LinkState.ShowCode(state.url)
+                FfiLinkState.Registering -> LinkState.Registering
+                FfiLinkState.Linked -> LinkState.Linked
+                is FfiLinkState.Failed -> LinkState.Failed(state.reason)
+            }
+            if (mapped == LinkState.Linked) {
+                scope.launch {
+                    load()
+                    _linkState.value = mapped
+                }
+            } else {
+                _linkState.value = mapped
+            }
+        }
+
+        override fun onIncomingCall(call: FfiIncomingCall) {
+            calls?.received(call)
+        }
+
+        override fun onLog(level: Int, tag: String, message: String) {
+            Log.println(level.coerceIn(Log.VERBOSE, Log.ERROR), tag, message)
+        }
+    }
+
+    private fun core(): StillCore {
+        coreInstance?.let { return it }
+        return synchronized(this) {
+            coreInstance ?: run {
+                val dbFile = context.getDatabasePath("still-pq.db")
+                dbFile.parentFile?.mkdirs()
+                val legacyDb = context.getDatabasePath("still.db")
+                val attachmentsDir = File(context.filesDir, "attachments").apply { mkdirs() }
+                DbKeyStore.withKey(context) { key ->
+                    StillCore(
+                        dbPath = dbFile.absolutePath,
+                        legacyPlaintextPath = legacyDb.absolutePath,
+                        attachmentsDir = attachmentsDir.absolutePath,
+                        dbKey = key,
+                        power = power,
+                        events = eventCallback,
+                    )
+                }.also { coreInstance = it }
+            }
+        }
+    }
+
+    /** Reads the stored account and, if linked, starts receiving. Returns true if linked. */
+    suspend fun load(): Boolean = withContext(Dispatchers.IO) {
+        val c = core()
+        val info = c.accountInfo()
+        _account.value = info?.let { AccountInfo(it.number, it.deviceId) }
+        _settings.value = c.settings().toKotlin()
+        if (info != null) {
+            synchronized(this@SignalClient) {
+                if (calls == null) {
+                    calls = Calls(context, c, power, info.aci, info.deviceId) { _call.value = it }
+                }
+            }
+            c.startReceiving()
+            dbVersion.update { it + 1 }
+            true
+        } else {
+            false
+        }
+    }
+
+    /** Saves the settings. */
+    fun update(change: (Settings) -> Settings) {
+        scope.launch(Dispatchers.IO) {
+            val c = core()
+            val next = change(c.settings().toKotlin())
+            c.updateSettings(next.toFfi())
+            _settings.value = next
+        }
+    }
+
+    /**
+     * Makes Still the account's main device; the Signal app is signed out by the server.
+     * Returns null on success, after which the process must be restarted, or a reason.
+     */
+    suspend fun becomeMainDevice(): String? = withContext(Dispatchers.IO) {
+        try {
+            core().becomeMainDevice()
+        } catch (e: Exception) {
+            Log.w("StillRegister", "Registration failed: ${e.javaClass.simpleName}")
+            "Something went wrong. Nothing was changed."
+        }
+    }
+
+    /** True once this build is old enough that Signal may soon stop accepting it. */
+    val updateDue: Boolean
+        get() = ChronoUnit.DAYS.between(LocalDate.parse(librariesUpdated), LocalDate.now()) >= UPDATE_DUE_AFTER_DAYS
+
+    /** The date this build's Signal libraries were brought up to date. */
+    val librariesUpdated: String get() = rustLibrariesUpdated()
+
+    // --- Voice Calls ---
+
+    fun startCall(threadId: Long) { calls?.start(threadId) }
+    fun acceptCall() {
+        ConnectionService.start(context)
+        calls?.accept()
+    }
+    fun endCall() { calls?.hangUp() }
+    fun setCallMuted(muted: Boolean) { calls?.setMuted(muted) }
+    fun setCallSpeaker(on: Boolean) { calls?.setSpeaker(on) }
+
+    // --- Reactive Queries ---
+
+    /** Conversations, newest first. */
+    fun threads(archived: Boolean = false): Flow<List<ThreadSummary>> =
+        dbVersion.map { core().threads(archived).map { it.toKotlin() } }.distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    /** How many conversations are archived. */
+    fun archivedCount(): Flow<Int> =
+        dbVersion.map { core().archivedCount() }.distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    fun setArchived(threadId: Long, archived: Boolean) {
+        scope.launch(Dispatchers.IO) { core().setArchived(threadId, archived) }
+    }
+
+    /** Creates a group with the given contacts and returns its conversation, or null if Signal refused. */
+    suspend fun createGroup(name: String, contactIds: List<Long>): Long? = withContext(Dispatchers.IO) {
+        core().createGroup(name, contactIds.toLongArray())
+    }
+
+    /** One conversation, including an empty one that is not in the list yet. */
+    fun thread(id: Long): Flow<ThreadSummary?> =
+        dbVersion.map { core().thread(id)?.toKotlin() }.distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    /** Everyone Still has a name for, by name. */
+    fun contacts(): Flow<List<Contact>> =
+        dbVersion.map { core().contacts().map { Contact(it.id, it.name, it.number) } }.distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    /** The conversation with a contact, created empty if there is none. */
+    suspend fun threadWith(contactId: Long): Long = withContext(Dispatchers.IO) {
+        core().threadWith(contactId)
+    }
+
+    /** Names of a group's members, for its header. */
+    suspend fun members(threadId: Long): List<String> = withContext(Dispatchers.IO) {
+        core().groupMembers(threadId).map { it.name }
     }
 
     /** Members of a group, by name. Empty for a conversation with one person. */
     suspend fun groupMembers(threadId: Long): List<Member> = withContext(Dispatchers.IO) {
-        db.chats().members(threadId).map { Member(it.id, it.name ?: it.e164 ?: "Unknown") }
+        core().groupMembers(threadId).map { Member(it.id, it.name) }
     }
 
-    /** Adds, changes or removes this account's reaction to a message. */
-    fun react(messageId: Long, emoji: String) { sendQueue?.react(messageId, emoji) }
+    /** The newest [limit] messages of a conversation, oldest first. */
+    fun messages(threadId: Long, limit: Int = 60): Flow<List<ChatMessage>> =
+        dbVersion.map {
+            core().messages(threadId, limit).map { m ->
+                ChatMessage(
+                    id = m.id,
+                    outgoing = m.outgoing,
+                    sender = m.sender,
+                    body = m.body,
+                    sentAt = m.sentAt,
+                    status = MessageStatus.entries[m.status.coerceIn(0, MessageStatus.entries.lastIndex)],
+                    edited = m.edited,
+                    quote = m.quote,
+                    reactions = m.reactions,
+                    attachments = m.attachments.map { a ->
+                        ChatAttachment(
+                            id = a.id,
+                            kind = when (a.kind) {
+                                FfiAttachmentKind.PHOTO -> AttachmentKind.Photo
+                                FfiAttachmentKind.VOICE -> AttachmentKind.Voice
+                                FfiAttachmentKind.FILE -> AttachmentKind.File
+                            },
+                            path = a.path,
+                            name = a.name,
+                            size = a.size,
+                            contentType = a.contentType,
+                        )
+                    },
+                    isEvent = m.isEvent,
+                )
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.IO)
 
-    /** Deletes one of our messages for everyone in the conversation. */
-    fun deleteForEveryone(messageId: Long) { sendQueue?.deleteForEveryone(messageId, processor::deleteLocally) }
+    // --- Attachments ---
 
-    /** Replaces the text of one of our own messages, here and for everyone it was sent to. */
-    fun edit(messageId: Long, text: String) { sendQueue?.edit(messageId, text, processor::editLocally) }
-
-    /** Stops or resumes notifications for one conversation. */
-    fun setMuted(threadId: Long, muted: Boolean) { scope.launch(Dispatchers.IO) { db.chats().setMuted(threadId, muted) } }
-
-    /** Deletes every message of a conversation from this phone. Nobody else is affected. */
-    fun clearConversation(threadId: Long) { scope.launch(Dispatchers.IO) { processor.clear(threadId) } }
-
-    /** Deletes a message from this phone only. */
-    fun deleteForMe(messageId: Long) { scope.launch(Dispatchers.IO) { processor.deleteLocally(messageId) } }
-
-    /** Sets the disappearing-message timer of a conversation; 0 turns it off. In a group this needs [ThreadSummary.canEdit]. */
-    fun setTimer(threadId: Long, seconds: Int) {
-        scope.launch(Dispatchers.IO) {
-            if (db.chats().thread(threadId)?.groupMasterKey == null) sendQueue?.setTimer(threadId, seconds)
-            else changeGroup(threadId) { it.createModifyGroupTimerChange(seconds) }
-        }
+    /** Decrypts an encrypted `.stla` attachment directly into RAM (or reads legacy plaintext). */
+    fun readAttachmentBytes(path: String): ByteArray? = try {
+        core().readAttachmentBytes(path)
+    } catch (e: Exception) {
+        Log.w("StillMedia", "Could not read attachment: ${e.javaClass.simpleName}")
+        null
     }
-
-    /** Renames a group. Needs [ThreadSummary.canEdit]. */
-    fun renameGroup(threadId: Long, name: String) {
-        changeGroup(threadId) { it.createModifyGroupTitle(name) }
-    }
-
-    private fun changeGroup(threadId: Long, after: () -> Unit = {}, change: (GroupsV2Operations.GroupOperations) -> GroupChange.Actions.Builder) {
-        directory?.changeGroup(threadId, change) { signed, former ->
-            sendQueue?.announceGroupChange(threadId, signed, former)
-            after()
-        }
-    }
-
-    /** Removes someone from a group. Needs [ThreadSummary.canEdit]. */
-    fun removeMember(threadId: Long, memberId: Long) {
-        scope.launch(Dispatchers.IO) {
-            val aci = db.chats().recipient(memberId)?.aci?.let(ACI::parseOrNull) ?: return@launch
-            changeGroup(threadId) { it.createRemoveMembersChange(setOf(aci), false, emptyList()) }
-        }
-    }
-
-    /** Adds a contact to a group, or invites them if their profile cannot be confirmed. Needs [ThreadSummary.canEdit]. */
-    fun addMember(threadId: Long, contactId: Long) {
-        scope.launch(Dispatchers.IO) {
-            val candidate = directory?.candidate(contactId) ?: return@launch
-            val self = ACI.parseOrThrow(store.aci ?: return@launch)
-            changeGroup(threadId) { it.createModifyGroupMembershipChange(setOf(candidate), emptySet(), self).sourceUserId(self.toByteString()) }
-        }
-    }
-
-    /** Leaves a group. The conversation stays, with a line saying so. */
-    fun leaveGroup(threadId: Long) {
-        scope.launch(Dispatchers.IO) {
-            val self = ACI.parseOrThrow(store.aci ?: return@launch)
-            changeGroup(threadId, after = {
-                directory?.removeMembers(threadId)
-                processor.note(threadId, "You left the group")
-            }) { it.createLeaveAndPromoteMembersToAdmin(self, emptyList()) }
-        }
-    }
-
-    fun setPinned(threadId: Long, pinned: Boolean) { scope.launch(Dispatchers.IO) { db.chats().setPinned(threadId, pinned) } }
-
-    /** Blocking is kept on this phone: nothing from the conversation is stored or announced here. */
-    fun setBlocked(threadId: Long, blocked: Boolean) { scope.launch(Dispatchers.IO) { db.chats().setBlocked(threadId, blocked) } }
 
     /**
-     * The safety number shared with the other person in a conversation: sixty digits that
-     * match on both phones if nobody sits in between. Null before any message was exchanged.
+     * Decrypts an encrypted attachment into an ephemeral file under `cacheDir/open/` so an
+     * external viewer app can read it via `FileProvider`. Cleared on app pause/startup.
      */
+    fun materializeAttachmentTemp(path: String, fileName: String): File? = try {
+        val bytes = core().readAttachmentBytes(path)
+        val dir = File(context.cacheDir, "open").apply { mkdirs() }
+        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file.bin" }
+        File(dir, "${System.currentTimeMillis()}-$safeName").apply { writeBytes(bytes) }
+    } catch (e: Exception) {
+        Log.w("StillMedia", "Could not open attachment: ${e.javaClass.simpleName}")
+        null
+    }
+
+    /** Downloads an attachment that did not come down on its own. */
+    fun download(attachmentId: Long) {
+        scope.launch(Dispatchers.IO) { core().downloadAttachment(attachmentId) }
+    }
+
+    /**
+     * Encrypts [path] into Still's attachment vault, deletes the plaintext source file, and
+     * queues the attachment for delivery.
+     */
+    suspend fun sendFile(threadId: Long, path: String, contentType: String, name: String?, voiceNote: Boolean) = withContext(Dispatchers.IO) {
+        core().sendFile(threadId, path, contentType, name, voiceNote)
+    }
+
+    // --- Messaging & Conversation Actions ---
+
+    suspend fun markRead(threadId: Long) = withContext(Dispatchers.IO) {
+        core().markRead(threadId)
+        Notifier.cancel(context, threadId)
+    }
+
+    fun react(messageId: Long, emoji: String) {
+        scope.launch(Dispatchers.IO) { core().react(messageId, emoji) }
+    }
+
+    fun deleteForEveryone(messageId: Long) {
+        scope.launch(Dispatchers.IO) { core().deleteForEveryone(messageId) }
+    }
+
+    fun edit(messageId: Long, text: String) {
+        scope.launch(Dispatchers.IO) { core().editMessage(messageId, text) }
+    }
+
+    fun setMuted(threadId: Long, muted: Boolean) {
+        scope.launch(Dispatchers.IO) { core().setMuted(threadId, muted) }
+    }
+
+    fun clearConversation(threadId: Long) {
+        scope.launch(Dispatchers.IO) { core().clearConversation(threadId) }
+    }
+
+    fun deleteForMe(messageId: Long) {
+        scope.launch(Dispatchers.IO) { core().deleteForMe(messageId) }
+    }
+
+    fun setTimer(threadId: Long, seconds: Int) {
+        scope.launch(Dispatchers.IO) { core().setTimer(threadId, seconds) }
+    }
+
+    fun renameGroup(threadId: Long, name: String) {
+        scope.launch(Dispatchers.IO) { core().renameGroup(threadId, name) }
+    }
+
+    fun removeMember(threadId: Long, memberId: Long) {
+        scope.launch(Dispatchers.IO) { core().removeGroupMember(threadId, memberId) }
+    }
+
+    fun addMember(threadId: Long, contactId: Long) {
+        scope.launch(Dispatchers.IO) { core().addGroupMember(threadId, contactId) }
+    }
+
+    fun leaveGroup(threadId: Long) {
+        scope.launch(Dispatchers.IO) { core().leaveGroup(threadId) }
+    }
+
+    fun setPinned(threadId: Long, pinned: Boolean) {
+        scope.launch(Dispatchers.IO) { core().setPinned(threadId, pinned) }
+    }
+
+    fun setBlocked(threadId: Long, blocked: Boolean) {
+        scope.launch(Dispatchers.IO) { core().setBlocked(threadId, blocked) }
+    }
+
+    /** Sixty-digit safety number shared with the peer in a 1:1 thread, or null if no key yet. */
     suspend fun safetyNumber(threadId: Long): String? = withContext(Dispatchers.IO) {
-        try {
-            val self = ACI.parseOrThrow(store.aci ?: return@withContext null)
-            val their = db.chats().thread(threadId)?.recipientId?.let { db.chats().recipient(it) }?.aci?.let(ACI::parseOrNull) ?: return@withContext null
-            val ours = store.identity(0)?.publicKey ?: return@withContext null
-            val theirs = db.sessions().identity(0, their.toString())?.identityKey?.let(::IdentityKey) ?: return@withContext null
-            NumericFingerprintGenerator(5200).createFor(2, self.toByteArray(), ours, their.toByteArray(), theirs).displayableFingerprint.displayText
-        } catch (e: Exception) {
-            null
-        }
+        try { core().safetyNumber(threadId) } catch (_: Exception) { null }
     }
 
     /** Messages containing [query], newest first. */
     suspend fun search(query: String): List<SearchHit> = withContext(Dispatchers.IO) {
-        val text = query.trim()
-        if (text.length < 2) return@withContext emptyList()
-        val self = store.aci
-        val escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        db.chats().search(escaped).map {
-            val title = when {
-                it.groupId != null -> it.title ?: "Group"
-                it.aci == self -> "Note to Self"
-                else -> it.name ?: "Unknown contact"
-            }
-            SearchHit(it.messageId, it.threadId, title, it.body, it.sentAt)
-        }
+        core().search(query).map { SearchHit(it.messageId, it.threadId, it.title, it.body, it.time) }
     }
 
-    /** Tells the other person that the user is typing or has stopped, if their settings allow it. */
-    fun typing(threadId: Long, started: Boolean) { sendQueue?.typing(threadId, started) }
+    fun typing(threadId: Long, started: Boolean) {
+        scope.launch(Dispatchers.IO) { core().typing(threadId, started) }
+    }
 
-    /**
-     * Queues [text] for a conversation. It is sent when there is a connection. Anything but
-     * Note to Self is refused, and shown as not sent, unless the user has switched on
-     * sending to contacts. Groups cannot be written to yet.
-     */
     suspend fun send(threadId: Long, text: String, replyTo: Long? = null) = withContext(Dispatchers.IO) {
-        processor.outgoing(threadId, text, replyTo)
-        expiryChanged.trySend(Unit)
-        sendQueue?.kick()
+        core().sendText(threadId, text, replyTo)
     }
 
-    /** Tries a failed message again. This also accepts a changed safety number, if that was the cause. */
-    fun retry(messageId: Long, threadId: Long) { sendQueue?.retry(messageId, threadId) }
+    fun retry(messageId: Long, threadId: Long) {
+        scope.launch(Dispatchers.IO) { core().retryMessage(messageId, threadId) }
+    }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var linkJob: Job? = null
-    private val _linkState = MutableStateFlow<LinkState?>(null)
-    /** Progress of the current or last linking attempt; null when none has been started. */
-    val linkState: StateFlow<LinkState?> = _linkState
+    // --- Secondary Device Linking ---
 
-    /**
-     * Starts linking to an existing account. It runs for the life of the process, not of
-     * any screen: the user has to leave Still to approve the link in Signal, and the link
-     * code dies the moment its socket is closed.
-     */
-    @Synchronized
     fun startLinking(deviceName: String = "Still") {
-        if (linkJob?.isActive == true) return
-        linkJob = scope.launch {
-            linking.link(deviceName).collect {
-                if (it is LinkState.Linked) load()
-                _linkState.value = it
-            }
+        scope.launch(Dispatchers.IO) { core().startLinking(deviceName) }
+    }
+
+    fun cancelLinking() {
+        scope.launch(Dispatchers.IO) {
+            core().cancelLinking()
+            _linkState.value = null
         }
     }
 
-    @Synchronized
-    fun cancelLinking() {
-        linkJob?.cancel()
-        linkJob = null
-        _linkState.value = null
-    }
+    private fun FfiThreadSummary.toKotlin() = ThreadSummary(
+        id = id, title = title, snippet = snippet, time = time, unread = unread,
+        isGroup = isGroup, isSelf = isSelf, expireTimer = expireTimer, canEdit = canEdit,
+        muted = muted, pinned = pinned, blocked = blocked, archived = archived,
+    )
+
+    private fun FfiSettings.toKotlin() = Settings(
+        readReceipts = readReceipts,
+        typingIndicators = typingIndicators,
+        notifications = notifications,
+        preview = Preview.entries[preview.coerceIn(0, Preview.entries.lastIndex)],
+        enterSends = enterSends,
+        largeText = largeText,
+    )
+
+    private fun Settings.toFfi() = FfiSettings(
+        readReceipts = readReceipts,
+        typingIndicators = typingIndicators,
+        notifications = notifications,
+        preview = preview.ordinal,
+        enterSends = enterSends,
+        largeText = largeText,
+    )
 
     companion object {
         const val LIST_VISIBLE = -1L
-        /** Signal retires a version after about ninety days; warn a month before that. */
         private const val UPDATE_DUE_AFTER_DAYS = 60
-        private const val NOTIFICATIONS = "setting.notifications"
-        private const val PREVIEW = "setting.preview"
-        private const val ENTER_SENDS = "setting.enter_sends"
-        private const val LARGE_TEXT = "setting.large_text"
         /** Intent extra naming the conversation a notification should open. */
         const val EXTRA_THREAD = Notifier.EXTRA_THREAD
 

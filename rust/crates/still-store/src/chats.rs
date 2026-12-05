@@ -1097,6 +1097,81 @@ impl<'a> ChatDao<'a> {
             .execute("DELETE FROM attachment WHERE id = ?1", [id])?;
         Ok(())
     }
+
+    pub fn archived_count(&self) -> Result<i32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM thread WHERE lastMessageAt > 0 AND blocked = 0 AND archived = 1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn thread_summary(&self, id: i64) -> Result<Option<ThreadListRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT t.id, t.recipientId, t.groupId, t.title, t.lastMessageAt, t.snippet, t.unread,
+                        t.expireTimer, t.canEdit, t.muted, t.pinned, t.blocked, t.archived,
+                        r.aci, r.e164, COALESCE(r.name, r.profileName) AS name
+                 FROM thread t
+                 LEFT JOIN recipient r ON r.id = t.recipientId
+                 WHERE t.id = ?1",
+                [id],
+                row_to_thread_list,
+            )
+            .optional()?)
+    }
+
+    pub fn threads_with_expired(&self, now_ms: i64) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT threadId FROM message
+             WHERE expiresIn > 0 AND expireStartedAt IS NOT NULL AND expireStartedAt + expiresIn * 1000 <= ?1",
+        )?;
+        let rows = stmt
+            .query_map([now_ms], |r| r.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn next_expiry(&self) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT MIN(expireStartedAt + expiresIn * 1000) FROM message
+                 WHERE expiresIn > 0 AND expireStartedAt IS NOT NULL",
+                [],
+                |r| r.get::<_, Option<i64>>(0),
+            )?)
+    }
+
+    pub fn last_sender_name(&self, thread_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT COALESCE(r.name, r.profileName, r.e164)
+                 FROM message m
+                 JOIN recipient r ON r.id = m.senderId
+                 WHERE m.threadId = ?1 AND m.senderId IS NOT NULL
+                 ORDER BY m.sentAt DESC
+                 LIMIT 1",
+                [thread_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn non_vault_attachments(&self) -> Result<Vec<AttachmentRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, messageId, pointer, contentType, fileName, size, voiceNote, localPath
+             FROM attachment
+             WHERE localPath IS NOT NULL AND localPath NOT LIKE '%.stla'",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_attachment)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 fn row_to_attachment(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRow> {

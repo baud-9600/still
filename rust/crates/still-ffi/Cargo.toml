@@ -10,6 +10,7 @@ crate-type = ["staticlib", "cdylib"]
 
 [dependencies]
 boltffi.workspace = true
+log.workspace = true
 still-core.workspace = true
 zeroize.workspace = true
 zeroizing-alloc.workspace = true

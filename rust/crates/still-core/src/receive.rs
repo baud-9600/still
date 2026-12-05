@@ -323,7 +323,7 @@ impl ReceiveLoop {
             )
         };
 
-        let decrypted = match decrypt_envelope(
+        let decrypted = match futures::executor::block_on(decrypt_envelope(
             &envelope,
             server_delivered_timestamp,
             local_service_id,
@@ -331,9 +331,7 @@ impl ReceiveLoop {
             self.device_id,
             &self.trust_roots,
             &mut proto_store,
-        )
-        .await
-        {
+        )) {
             Ok(Some(dec)) => dec,
             Ok(None) => return Ok(()),
             Err(SignalError::Protocol(ref pe)) if is_resendable_protocol_error(pe) => {
@@ -358,9 +356,12 @@ impl ReceiveLoop {
                 .map_err(SignalError::from)?;
             let remote_addr = ProtocolAddress::new(sender_aci_str.clone(), sender_device_id);
             let mut aci_store = self.store.protocol_store(AccountKind::Aci);
-            process_sender_key_distribution_message(&remote_addr, &skdm, &mut aci_store)
-                .await
-                .map_err(SignalError::from)?;
+            futures::executor::block_on(process_sender_key_distribution_message(
+                &remote_addr,
+                &skdm,
+                &mut aci_store,
+            ))
+            .map_err(SignalError::from)?;
         }
 
         if !matches!(content.content, Some(content::Content::TypingMessage(_))) {

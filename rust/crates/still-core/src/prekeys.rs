@@ -202,7 +202,9 @@ impl PreKeyManager {
         };
 
         let signed_stale = match active_signed {
-            Some(id) => match proto_store.get_signed_pre_key(SignedPreKeyId::from(id)).await {
+            Some(id) => match futures::executor::block_on(
+                proto_store.get_signed_pre_key(SignedPreKeyId::from(id)),
+            ) {
                 Ok(rec) => {
                     let ts = rec
                         .timestamp()
@@ -235,7 +237,9 @@ impl PreKeyManager {
         };
 
         let last_resort_stale = match active_last_resort {
-            Some(id) => match proto_store.get_kyber_pre_key(KyberPreKeyId::from(id)).await {
+            Some(id) => match futures::executor::block_on(
+                proto_store.get_kyber_pre_key(KyberPreKeyId::from(id)),
+            ) {
                 Ok(rec) => {
                     let ts = rec
                         .timestamp()

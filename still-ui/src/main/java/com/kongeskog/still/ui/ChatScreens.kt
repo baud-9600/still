@@ -385,13 +385,29 @@ private fun BubbleImage(path: String, onClick: () -> Unit) {
     }
 }
 
+/** Optional hook allowing the app layer to decrypt encrypted `.stla` images directly in RAM. */
+object AttachmentMedia {
+    @Volatile
+    var readBytes: ((String) -> ByteArray?)? = null
+}
+
 /** Decodes a picture no larger than about [maxSide] pixels on its longer side. */
 fun decode(path: String, maxSide: Int): ImageBitmap? = try {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
-    var sample = 1
-    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
-    BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+    val loader = AttachmentMedia.readBytes
+    if (loader != null && path.endsWith(".stla")) {
+        val bytes = loader(path) ?: return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+    } else {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
+        BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+    }
 } catch (e: Exception) {
     null
 }

@@ -62,6 +62,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
 import com.kongeskog.still.bridge.AttachmentKind
 import com.kongeskog.still.ui.AttachmentItem
+import com.kongeskog.still.ui.AttachmentMedia
 import com.kongeskog.still.ui.AttachmentType
 import com.kongeskog.still.ui.PhotoScreen
 import com.kongeskog.still.ui.RecordingUi
@@ -103,8 +104,10 @@ private sealed interface Nav {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        clearOpenCache(this)
         takeThread(intent)
         val client = SignalClient.get(this)
+        AttachmentMedia.readBytes = client::readAttachmentBytes
         setContent {
             ThemeMMD {
                 var loaded by remember { mutableStateOf(false) }
@@ -183,6 +186,11 @@ class MainActivity : ComponentActivity() {
         resumed = false
         publishVisible()
         super.onPause()
+    }
+
+    override fun onStop() {
+        clearOpenCache(this)
+        super.onStop()
     }
 
     /** Tells the client what is on screen, so it does not notify about it. */
@@ -446,8 +454,8 @@ class MainActivity : ComponentActivity() {
                     file == null -> Unit
                     path == null -> client.download(attachmentId)
                     file.kind == AttachmentKind.Photo -> onPhoto(path)
-                    file.kind == AttachmentKind.Voice -> player.toggle(attachmentId, path)
-                    else -> openFile(this, path, file.contentType)
+                    file.kind == AttachmentKind.Voice -> player.toggle(attachmentId, path, client::readAttachmentBytes)
+                    else -> openFile(this, path, file.contentType) { client.materializeAttachmentTemp(it, file.name) }
                 }
             },
             onAttach = {

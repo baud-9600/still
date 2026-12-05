@@ -22,12 +22,15 @@ use signal_crypto::{Aes256GcmDecryption, Aes256GcmEncryption};
 use zeroize::Zeroizing;
 use zkgroup::auth::AuthCredentialWithPniResponse;
 use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
-use zkgroup::profiles::ProfileKey;
+use zkgroup::profiles::{
+    ExpiringProfileKeyCredential, ExpiringProfileKeyCredentialResponse, ProfileKey,
+};
 
-use crate::env::{CHAT_HTTP_HOST, STORAGE_HTTP_HOST, zk_group_server_public_params};
+use crate::env::{STORAGE_HTTP_HOST, zk_group_server_public_params};
 use crate::proto::groups::{self as gp, Group};
 use crate::proto::signalservice::{
-    ManifestRecord, ReadOperation, StorageItem, StorageItems, StorageManifest, StorageRecord,
+    ContactDetails, ManifestRecord, ReadOperation, StorageItem, StorageItems, StorageManifest,
+    StorageRecord,
 };
 use crate::transport::SignalTransport;
 use crate::{Result, SignalError};
@@ -268,6 +271,7 @@ pub fn decrypt_profile_name(profile_key: &[u8; 32], encrypted_b64: &str) -> Resu
 #[derive(Debug, Deserialize)]
 struct ProfileResponse {
     name: Option<String>,
+    credential: Option<String>,
 }
 
 /// Fetches and decrypts a contact's profile display name over the authenticated chat WebSocket.
@@ -300,6 +304,111 @@ pub async fn fetch_profile_name(
         Some(enc) => decrypt_profile_name(&profile_key_bytes, &enc),
         None => Ok(None),
     }
+}
+
+/// Fetches a contact's (or our own) `ExpiringProfileKeyCredential` for Groups v2 membership actions.
+pub async fn fetch_profile_credential(
+    auth_ws: &ChatConnection,
+    aci: Aci,
+    profile_key_bytes: [u8; 32],
+) -> Result<ExpiringProfileKeyCredential> {
+    let server_params = zk_group_server_public_params()?;
+    let profile_key = ProfileKey::create(profile_key_bytes);
+    let version = profile_key.get_profile_key_version(aci);
+
+    let mut randomness = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut randomness);
+    let ctx = server_params.create_profile_key_credential_request_context(
+        randomness,
+        aci,
+        profile_key,
+    );
+    let req_hex = hex::encode(zkgroup::serialize(&ctx.get_request()));
+
+    let path = format!(
+        "/v1/profile/{}/{}/{}?credentialType=expiringProfileKey",
+        aci.service_id_string(),
+        version.as_ref(),
+        req_hex,
+    );
+    let reply = SignalTransport::ws_request(
+        auth_ws,
+        Method::GET,
+        &path,
+        HeaderMap::new(),
+        None,
+        Duration::from_secs(20),
+    )
+    .await?
+    .ensure_success("/v1/profile/credential")?;
+
+    let resp: ProfileResponse = serde_json::from_slice(&reply.body)
+        .map_err(|e| SignalError::Transport(format!("parse profile credential json: {e}")))?;
+    let cred_b64 = resp
+        .credential
+        .ok_or(SignalError::Crypto("profile response missing credential"))?;
+    let cred_bytes = BASE64
+        .decode(cred_b64)
+        .map_err(|_| SignalError::Crypto("invalid profile credential base64"))?;
+    let cred_resp: ExpiringProfileKeyCredentialResponse = zkgroup::deserialize(&cred_bytes)
+        .map_err(|_| SignalError::Crypto("invalid profile credential response"))?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    server_params
+        .receive_expiring_profile_key_credential(
+            &ctx,
+            &cred_resp,
+            zkgroup::Timestamp::from_epoch_seconds(now_secs),
+        )
+        .map_err(|_| SignalError::Crypto("failed to verify expiring profile key credential"))
+}
+
+/// Parses Signal's length-prefixed `SyncMessage.Contacts` attachment stream (`DeviceContactsReader`).
+///
+/// Format: repeated `(varint32 len, ContactDetails[len], raw avatar bytes[avatar.length])`.
+pub fn parse_device_contacts_stream(data: &[u8]) -> Result<Vec<ContactDetails>> {
+    const MAX_RECORD_LEN: usize = 1024 * 1024;
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+
+    while pos < data.len() {
+        let mut len: u64 = 0;
+        let mut shift = 0u32;
+        loop {
+            if pos >= data.len() || shift > 35 {
+                return Err(SignalError::InvalidEnvelope("truncated contact varint"));
+            }
+            let b = data[pos];
+            pos += 1;
+            len |= ((b & 0x7F) as u64) << shift;
+            if (b & 0x80) == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|&n| n <= MAX_RECORD_LEN)
+            .ok_or(SignalError::InvalidEnvelope("contact record length out of range"))?;
+        if pos.saturating_add(len) > data.len() {
+            return Err(SignalError::InvalidEnvelope("truncated contact record"));
+        }
+        let details = ContactDetails::decode(&data[pos..pos + len])?;
+        pos += len;
+
+        if let Some(avatar) = details.avatar.as_ref() {
+            let av_len = avatar.length.unwrap_or(0) as usize;
+            if pos.saturating_add(av_len) > data.len() {
+                return Err(SignalError::InvalidEnvelope("truncated contact avatar"));
+            }
+            pos += av_len;
+        }
+        out.push(details);
+    }
+
+    Ok(out)
 }
 
 // --- Groups v2 ---
@@ -399,7 +508,7 @@ pub fn build_groups_v2_auth_header(
     )))
 }
 
-/// Fetches and decrypts a Groups v2 state (`GET /v2/groups`) using `group_master_key`.
+/// Fetches and decrypts a Groups v2 state (`GET /v2/groups/` on `storage.signal.org`).
 pub async fn fetch_group_state(
     transport: &SignalTransport,
     group_master_key: [u8; 32],
@@ -412,18 +521,293 @@ pub async fn fetch_group_state(
     );
     let reply = transport
         .https_request(
-            CHAT_HTTP_HOST,
+            STORAGE_HTTP_HOST,
             Method::GET,
-            "/v2/groups",
+            "/v2/groups/",
             headers,
             None,
             Duration::from_secs(30),
         )
         .await?
-        .ensure_success("/v2/groups")?;
+        .ensure_success("/v2/groups/")?;
 
-    let group = Group::decode(reply.body)?;
+    let group = match gp::GroupResponse::decode(reply.body.as_ref()) {
+        Ok(resp) if resp.group.is_some() => resp.group.unwrap(),
+        _ => Group::decode(reply.body)?,
+    };
     decrypt_group_proto(group_master_key, &group)
+}
+
+/// Candidate member for Groups v2 creation or addition.
+///
+/// With a verified [`ExpiringProfileKeyCredential`], they are added directly as a full member;
+/// without one, they are invited (`membersPendingProfileKey`).
+#[derive(Clone)]
+pub struct GroupCandidate {
+    pub aci: Aci,
+    pub credential: Option<ExpiringProfileKeyCredential>,
+}
+
+fn random_32() -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut buf);
+    buf
+}
+
+fn build_member_proto(
+    params: &GroupSecretParams,
+    candidate: &GroupCandidate,
+    role: gp::member::Role,
+) -> Result<gp::Member> {
+    let server_params = zk_group_server_public_params()?;
+    let cred = candidate
+        .credential
+        .ok_or(SignalError::Crypto("member credential required"))?;
+    let presentation = server_params.create_expiring_profile_key_credential_presentation(
+        random_32(),
+        *params,
+        cred,
+    );
+    Ok(gp::Member {
+        user_id: Vec::new(),
+        role: role as i32,
+        profile_key: Vec::new(),
+        presentation: zkgroup::serialize(&presentation).to_vec(),
+        joined_at_version: 0,
+        label_emoji: Vec::new(),
+        label_string: Vec::new(),
+    })
+}
+
+/// Builds a new encrypted Groups v2 [`Group`] protobuf ready for `PUT /v2/groups/`.
+pub fn build_new_group(
+    params: &GroupSecretParams,
+    title: &str,
+    creator: &GroupCandidate,
+    members: &[GroupCandidate],
+    expire_timer_secs: u32,
+) -> Result<Group> {
+    let title_blob = gp::GroupAttributeBlob {
+        content: Some(gp::group_attribute_blob::Content::Title(title.to_owned())),
+    };
+    let timer_blob = gp::GroupAttributeBlob {
+        content: Some(gp::group_attribute_blob::Content::DisappearingMessagesDuration(
+            expire_timer_secs,
+        )),
+    };
+
+    let mut full_members = Vec::with_capacity(1 + members.len());
+    let mut pending_members = Vec::new();
+    full_members.push(build_member_proto(
+        params,
+        creator,
+        gp::member::Role::Administrator,
+    )?);
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let creator_enc = zkgroup::serialize(&params.encrypt_service_id(creator.aci.into())).to_vec();
+
+    for cand in members {
+        if cand.aci == creator.aci {
+            continue;
+        }
+        if cand.credential.is_some() {
+            full_members.push(build_member_proto(params, cand, gp::member::Role::Default)?);
+        } else {
+            let uid_ct = zkgroup::serialize(&params.encrypt_service_id(cand.aci.into())).to_vec();
+            pending_members.push(gp::MemberPendingProfileKey {
+                member: Some(gp::Member {
+                    user_id: uid_ct,
+                    role: gp::member::Role::Default as i32,
+                    ..Default::default()
+                }),
+                added_by_user_id: creator_enc.clone(),
+                timestamp: now_ms,
+            });
+        }
+    }
+
+    Ok(Group {
+        public_key: zkgroup::serialize(&params.get_public_params()).to_vec(),
+        title: params.encrypt_blob(random_32(), &title_blob.encode_to_vec()),
+        disappearing_messages_timer: params.encrypt_blob(random_32(), &timer_blob.encode_to_vec()),
+        access_control: Some(gp::AccessControl {
+            attributes: gp::access_control::AccessRequired::Member as i32,
+            members: gp::access_control::AccessRequired::Member as i32,
+            add_from_invite_link: gp::access_control::AccessRequired::Unsatisfiable as i32,
+            member_label: gp::access_control::AccessRequired::Member as i32,
+        }),
+        version: 0,
+        members: full_members,
+        members_pending_profile_key: pending_members,
+        invite_link_password: random_32()[..16].to_vec(),
+        ..Default::default()
+    })
+}
+
+/// Builds `GroupChange.Actions` to rename a group.
+pub fn build_modify_title_actions(
+    params: &GroupSecretParams,
+    version: u32,
+    title: &str,
+) -> gp::group_change::Actions {
+    let blob = gp::GroupAttributeBlob {
+        content: Some(gp::group_attribute_blob::Content::Title(title.to_owned())),
+    };
+    gp::group_change::Actions {
+        version,
+        modify_title: Some(gp::group_change::actions::ModifyTitleAction {
+            title: params.encrypt_blob(random_32(), &blob.encode_to_vec()),
+        }),
+        ..Default::default()
+    }
+}
+
+/// Builds `GroupChange.Actions` to update a group's disappearing-messages timer.
+pub fn build_modify_timer_actions(
+    params: &GroupSecretParams,
+    version: u32,
+    seconds: u32,
+) -> gp::group_change::Actions {
+    let blob = gp::GroupAttributeBlob {
+        content: Some(gp::group_attribute_blob::Content::DisappearingMessagesDuration(seconds)),
+    };
+    gp::group_change::Actions {
+        version,
+        modify_disappearing_message_timer: Some(
+            gp::group_change::actions::ModifyDisappearingMessageTimerAction {
+                timer: params.encrypt_blob(random_32(), &blob.encode_to_vec()),
+            },
+        ),
+        ..Default::default()
+    }
+}
+
+/// Builds `GroupChange.Actions` to add or invite contacts to a group.
+pub fn build_add_members_actions(
+    params: &GroupSecretParams,
+    version: u32,
+    self_aci: Aci,
+    candidates: &[GroupCandidate],
+) -> Result<gp::group_change::Actions> {
+    let self_enc = zkgroup::serialize(&params.encrypt_service_id(self_aci.into())).to_vec();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut add_members = Vec::new();
+    let mut add_pending = Vec::new();
+    for cand in candidates {
+        if cand.credential.is_some() {
+            add_members.push(gp::group_change::actions::AddMemberAction {
+                added: Some(build_member_proto(params, cand, gp::member::Role::Default)?),
+                join_from_invite_link: false,
+            });
+        } else {
+            let uid_ct = zkgroup::serialize(&params.encrypt_service_id(cand.aci.into())).to_vec();
+            add_pending.push(gp::group_change::actions::AddMemberPendingProfileKeyAction {
+                added: Some(gp::MemberPendingProfileKey {
+                    member: Some(gp::Member {
+                        user_id: uid_ct,
+                        role: gp::member::Role::Default as i32,
+                        ..Default::default()
+                    }),
+                    added_by_user_id: self_enc.clone(),
+                    timestamp: now_ms,
+                }),
+            });
+        }
+    }
+    Ok(gp::group_change::Actions {
+        version,
+        add_members,
+        add_members_pending_profile_key: add_pending,
+        ..Default::default()
+    })
+}
+
+/// Builds `GroupChange.Actions` to remove member(s) (including self to leave).
+pub fn build_remove_members_actions(
+    params: &GroupSecretParams,
+    version: u32,
+    acis: &[Aci],
+) -> gp::group_change::Actions {
+    let delete_members = acis
+        .iter()
+        .map(|&aci| gp::group_change::actions::DeleteMemberAction {
+            deleted_user_id: zkgroup::serialize(&params.encrypt_service_id(aci.into())).to_vec(),
+        })
+        .collect();
+    gp::group_change::Actions {
+        version,
+        delete_members,
+        ..Default::default()
+    }
+}
+
+/// Creates a new Groups v2 group on `storage.signal.org` (`PUT /v2/groups/`).
+pub async fn put_new_group(
+    transport: &SignalTransport,
+    auth_header: &str,
+    group: &Group,
+) -> Result<()> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_str(auth_header).map_err(|_| SignalError::Config("invalid auth"))?,
+    );
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-protobuf"),
+    );
+    transport
+        .https_request(
+            STORAGE_HTTP_HOST,
+            Method::PUT,
+            "/v2/groups/",
+            headers,
+            Some(Bytes::from(group.encode_to_vec())),
+            Duration::from_secs(30),
+        )
+        .await?
+        .ensure_success("PUT /v2/groups/")?;
+    Ok(())
+}
+
+/// Applies a Groups v2 mutation on `storage.signal.org` (`PATCH /v2/groups/`) and returns
+/// the server-signed [`gp::GroupChange`] to announce to group members.
+pub async fn patch_group(
+    transport: &SignalTransport,
+    auth_header: &str,
+    actions: &gp::group_change::Actions,
+) -> Result<gp::GroupChange> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_str(auth_header).map_err(|_| SignalError::Config("invalid auth"))?,
+    );
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-protobuf"),
+    );
+    let reply = transport
+        .https_request(
+            STORAGE_HTTP_HOST,
+            Method::PATCH,
+            "/v2/groups/",
+            headers,
+            Some(Bytes::from(actions.encode_to_vec())),
+            Duration::from_secs(30),
+        )
+        .await?
+        .ensure_success("PATCH /v2/groups/")?;
+
+    let resp = gp::GroupChangeResponse::decode(reply.body)?;
+    resp.group_change
+        .ok_or(SignalError::InvalidEnvelope("missing group_change in PATCH response"))
 }
 
 /// Decrypts a Signal `Group` protobuf using the 32-byte `GroupMasterKey`.
@@ -614,5 +998,71 @@ mod tests {
         assert_eq!(dec.members[0].aci, aci);
         assert_eq!(dec.members[0].profile_key, Some([0x22; 32]));
         assert!(dec.members[0].is_admin);
+    }
+
+    #[test]
+    fn group_mutation_actions_and_contacts_stream_roundtrip() {
+        let master_key = [0x91u8; 32];
+        let params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key));
+
+        let title_act = build_modify_title_actions(&params, 5, "Walkers");
+        assert_eq!(title_act.version, 5);
+        let raw_title = params
+            .decrypt_blob(&title_act.modify_title.unwrap().title)
+            .unwrap();
+        let attr = gp::GroupAttributeBlob::decode(raw_title.as_slice()).unwrap();
+        assert_eq!(
+            attr.content,
+            Some(gp::group_attribute_blob::Content::Title("Walkers".into()))
+        );
+
+        let timer_act = build_modify_timer_actions(&params, 6, 86_400);
+        let raw_timer = params
+            .decrypt_blob(&timer_act.modify_disappearing_message_timer.unwrap().timer)
+            .unwrap();
+        let attr = gp::GroupAttributeBlob::decode(raw_timer.as_slice()).unwrap();
+        assert_eq!(
+            attr.content,
+            Some(gp::group_attribute_blob::Content::DisappearingMessagesDuration(86_400))
+        );
+
+        let alice = Aci::from_uuid_bytes([0x44; 16]);
+        let rm_act = build_remove_members_actions(&params, 7, &[alice]);
+        let dec_sid = params
+            .decrypt_service_id(
+                zkgroup::deserialize(&rm_act.delete_members[0].deleted_user_id).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(dec_sid, libsignal_core::ServiceId::Aci(alice));
+
+        // Length-prefixed ContactDetails stream with an inline avatar payload to skip past.
+        let c1 = ContactDetails {
+            aci: Some(alice.service_id_string()),
+            name: Some("Alice".into()),
+            number: Some("+15550001111".into()),
+            avatar: Some(crate::proto::signalservice::contact_details::Avatar {
+                content_type: Some("image/jpeg".into()),
+                length: Some(4),
+            }),
+            ..Default::default()
+        };
+        let c2 = ContactDetails {
+            aci: Some(Aci::from_uuid_bytes([0x55; 16]).service_id_string()),
+            name: Some("Bob".into()),
+            ..Default::default()
+        };
+        let mut stream = Vec::new();
+        let b1 = c1.encode_to_vec();
+        prost::encoding::encode_varint(b1.len() as u64, &mut stream);
+        stream.extend_from_slice(&b1);
+        stream.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // 4-byte avatar
+        let b2 = c2.encode_to_vec();
+        prost::encoding::encode_varint(b2.len() as u64, &mut stream);
+        stream.extend_from_slice(&b2);
+
+        let parsed = parse_device_contacts_stream(&stream).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name.as_deref(), Some("Alice"));
+        assert_eq!(parsed[1].name.as_deref(), Some("Bob"));
     }
 }

@@ -746,6 +746,87 @@ impl SendQueue {
             .await;
     }
 
+    /// Announces a newly created or modified Groups v2 state to all current and former members
+    /// (plus our own linked devices). Mirrors `SendQueue.announceGroupChange` in `MessageSender.kt`.
+    pub async fn announce_group_change(
+        &self,
+        auth_ws: &ChatConnection,
+        unauth_ws: Option<&ChatConnection>,
+        thread_id: i64,
+        signed_change: Option<Vec<u8>>,
+        former_member_acis: &[String],
+    ) {
+        let info = self.store.with_conn(|conn| {
+            let dao = ChatDao::new(conn);
+            let Some(thread) = dao.thread(thread_id)? else {
+                return Ok(None);
+            };
+            let current = dao.member_acis(thread_id)?;
+            Ok(Some((thread, current)))
+        });
+        let Ok(Some((thread, current))) = info else {
+            return;
+        };
+        let Some(master_key) = thread.group_master_key.clone() else {
+            return;
+        };
+        let now = now_millis() as u64;
+        let dm = DataMessage {
+            timestamp: Some(now),
+            group_v2: Some(GroupContextV2 {
+                master_key: Some(master_key),
+                revision: Some(thread.group_revision.max(0) as u32),
+                group_change: signed_change,
+            }),
+            ..Default::default()
+        };
+        let content = Content {
+            content: Some(content::Content::DataMessage(dm.clone())),
+            ..Default::default()
+        };
+
+        let mut recipients: HashSet<String> = current.into_iter().collect();
+        recipients.extend(former_member_acis.iter().cloned());
+        let self_str = self.self_aci.service_id_string();
+        recipients.remove(&self_str);
+
+        for aci_str in recipients {
+            let Some(aci) = parse_aci(Some(&aci_str), None) else {
+                continue;
+            };
+            let _ = self
+                .send_to_recipient(auth_ws, unauth_ws, aci, now, &content, false, false)
+                .await;
+        }
+        let sync = Content {
+            content: Some(content::Content::SyncMessage(SyncMessage {
+                content: Some(sync_message::Content::Sent(sync_message::Sent {
+                    timestamp: Some(now),
+                    message: Some(dm),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let _ = self.send_sync_content(auth_ws, now, &sync, false).await;
+    }
+
+    /// Sends a `SyncMessage.Request(CONTACTS)` to our primary device. Returns `true` if sent.
+    pub async fn send_contacts_sync_request(&self, auth_ws: &ChatConnection) -> bool {
+        let now = now_millis() as u64;
+        let sync = Content {
+            content: Some(content::Content::SyncMessage(SyncMessage {
+                content: Some(sync_message::Content::Request(sync_message::Request {
+                    r#type: Some(sync_message::request::Type::Contacts as i32),
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        self.send_sync_content(auth_ws, now, &sync, false).await == SendAttempt::Sent
+    }
+
     /// Sends a 1:1 RingRTC call signaling message (`CallMessage`) to `remote_aci`.
     pub async fn send_call_message(
         &self,
@@ -1013,7 +1094,7 @@ impl SendQueue {
             let outcome = if let (Some(uconn), Some((access_key, cert))) =
                 (unauth_ws, try_sealed.as_ref())
             {
-                match self.encrypt_sealed_for_devices(&target_str, &devices, cert, &padded).await {
+                match self.encrypt_sealed_for_devices(&target_str, &devices, cert, &padded) {
                     Ok(batch) => {
                         send_sealed_message(
                             uconn,
@@ -1033,7 +1114,7 @@ impl SendQueue {
                     Err(_) => return SendAttempt::Failed,
                 }
             } else {
-                match self.encrypt_unsealed_for_devices(&target_str, &devices, &padded).await {
+                match self.encrypt_unsealed_for_devices(&target_str, &devices, &padded) {
                     Ok(batch) => {
                         send_unsealed_message(
                             auth_ws,
@@ -1139,7 +1220,7 @@ impl SendQueue {
                 }
             }
 
-            let batch = match self.encrypt_unsealed_for_devices(&self_str, &devices, &padded).await
+            let batch = match self.encrypt_unsealed_for_devices(&self_str, &devices, &padded)
             {
                 Ok(b) => b,
                 Err(_) => return SendAttempt::Failed,
@@ -1245,7 +1326,7 @@ impl SendQueue {
                 continue;
             }
             let remote = ProtocolAddress::new(target.service_id_string(), dev_id);
-            match process_prekey_bundle(
+            match futures::executor::block_on(process_prekey_bundle(
                 &remote,
                 &local_addr,
                 &mut sess_store,
@@ -1253,9 +1334,7 @@ impl SendQueue {
                 &bundle,
                 SystemTime::now(),
                 &mut rng,
-            )
-            .await
-            {
+            )) {
                 Ok(()) => device_ids.push(dev_id),
                 Err(SignalProtocolError::UntrustedIdentity(_)) => {
                     if let Ok(key) = bundle.identity_key() {
@@ -1296,7 +1375,7 @@ impl SendQueue {
         Ok(())
     }
 
-    async fn encrypt_sealed_for_devices(
+    fn encrypt_sealed_for_devices(
         &self,
         target_str: &str,
         devices: &[DeviceId],
@@ -1313,14 +1392,12 @@ impl SendQueue {
 
         for &dev_id in devices {
             let dest = ProtocolAddress::new(target_str.to_owned(), dev_id);
-            let reg_id = sess_store
-                .load_session(&dest)
-                .await
+            let reg_id = futures::executor::block_on(sess_store.load_session(&dest))
                 .ok()
                 .flatten()
                 .and_then(|s| s.remote_registration_id().ok())
                 .unwrap_or(0);
-            let ct = sealed_sender_encrypt(
+            let ct = futures::executor::block_on(sealed_sender_encrypt(
                 &dest,
                 cert,
                 padded,
@@ -1328,15 +1405,14 @@ impl SendQueue {
                 &mut id_store,
                 SystemTime::now(),
                 &mut rng,
-            )
-            .await
+            ))
             .map_err(|_| SessionSetupError::Fatal)?;
             out.push(sealed_outbound(dev_id, reg_id, ct));
         }
         Ok(out)
     }
 
-    async fn encrypt_unsealed_for_devices(
+    fn encrypt_unsealed_for_devices(
         &self,
         target_str: &str,
         devices: &[DeviceId],
@@ -1353,14 +1429,12 @@ impl SendQueue {
 
         for &dev_id in devices {
             let dest = ProtocolAddress::new(target_str.to_owned(), dev_id);
-            let reg_id = sess_store
-                .load_session(&dest)
-                .await
+            let reg_id = futures::executor::block_on(sess_store.load_session(&dest))
                 .ok()
                 .flatten()
                 .and_then(|s| s.remote_registration_id().ok())
                 .unwrap_or(0);
-            let ct = message_encrypt(
+            let ct = futures::executor::block_on(message_encrypt(
                 padded,
                 &dest,
                 &local_addr,
@@ -1368,8 +1442,7 @@ impl SendQueue {
                 &mut id_store,
                 SystemTime::now(),
                 &mut rng,
-            )
-            .await
+            ))
             .map_err(|_| SessionSetupError::Fatal)?;
             out.push(SingleOutboundUnsealedMessage {
                 device_id: dev_id,
