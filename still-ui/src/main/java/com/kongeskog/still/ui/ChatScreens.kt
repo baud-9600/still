@@ -1,8 +1,10 @@
 package com.kongeskog.still.ui
 
 import android.graphics.BitmapFactory
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.graphics.ImageBitmap
@@ -52,9 +54,11 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -184,11 +188,12 @@ fun ConversationScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     // A tap on the messages closes the keyboard; a drag still scrolls.
+    val dismissKeyboard = {
+        keyboard?.hide()
+        focus.clearFocus()
+    }
     val tapToDismiss = Modifier.pointerInput(Unit) {
-        detectTapGestures {
-            keyboard?.hide()
-            focus.clearFocus()
-        }
+        detectTapGestures { dismissKeyboard() }
     }
     LaunchedEffect(messages.lastOrNull()?.id) {
         if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex, Int.MAX_VALUE / 2)
@@ -222,7 +227,7 @@ fun ConversationScreen(
                         }
                     }
                 }
-                items(messages.size, key = { messages[it].id }) { Bubble(messages[it], showSenders, largeText, playing, onMessage, onRetry, onAttachment) }
+                items(messages.size, key = { messages[it].id }) { Bubble(messages[it], showSenders, largeText, playing, onMessage, onRetry, onAttachment, dismissKeyboard) }
             }
         }
         HorizontalDividerMMD()
@@ -254,10 +259,12 @@ fun ConversationScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Bubble(
     item: BubbleItem, showSender: Boolean, largeText: Boolean, playing: Long?,
     onMessage: (Long) -> Unit, onRetry: (Long) -> Unit, onAttachment: (Long) -> Unit,
+    onDismissKeyboard: () -> Unit,
 ) {
     val style = if (largeText) MaterialTheme.typography.titleLarge.copy(lineHeight = 30.sp, fontWeight = FontWeight.Normal)
     else MaterialTheme.typography.bodyLarge.copy(lineHeight = 25.sp, letterSpacing = 0.2.sp)
@@ -266,6 +273,11 @@ private fun Bubble(
             TextMMD(item.body, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
         }
         return
+    }
+    val haptics = LocalHapticFeedback.current
+    val openMessage = {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        onMessage(item.id)
     }
     val shape = if (item.outgoing) RoundedCornerShape(12.dp, 12.dp, 0.dp, 12.dp) else RoundedCornerShape(12.dp)
     Column(
@@ -276,7 +288,13 @@ private fun Bubble(
             TextMMD(item.sender, Modifier.padding(start = 4.dp, bottom = 4.dp), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
         }
         // Direction is carried by border weight and corner, never by fill.
-        Column(Modifier.border(if (item.outgoing) 2.dp else 1.dp, Color.Black, shape).clickable { onMessage(item.id) }.padding(10.dp, 8.dp)) {
+        // Long-press anywhere on a bubble (text, photo, voice note, or file) vibrates and opens message actions.
+        Column(
+            Modifier
+                .border(if (item.outgoing) 2.dp else 1.dp, Color.Black, shape)
+                .combinedClickable(onClick = onDismissKeyboard, onLongClick = openMessage)
+                .padding(10.dp, 8.dp),
+        ) {
             if (item.quote != null) {
                 Row(Modifier.padding(bottom = 6.dp).height(IntrinsicSize.Min)) {
                     Box(Modifier.width(2.dp).fillMaxHeight().background(Color.Black))
@@ -285,9 +303,14 @@ private fun Bubble(
             }
             item.attachments.forEach { file ->
                 if (file.type == AttachmentType.Photo && file.path != null) {
-                    BubbleImage(file.path) { onAttachment(file.id) }
+                    BubbleImage(file.path, onClick = { onAttachment(file.id) }, onLongClick = openMessage)
                 } else {
-                    Row(Modifier.heightIn(min = 48.dp).clickable { onAttachment(file.id) }, verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier
+                            .heightIn(min = 48.dp)
+                            .combinedClickable(onClick = { onAttachment(file.id) }, onLongClick = openMessage),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         val icon = when (file.type) {
                             AttachmentType.Voice -> if (playing == file.id) Icons.Stop else Icons.Play
                             AttachmentType.Photo -> Icons.Attach
@@ -302,7 +325,12 @@ private fun Bubble(
         }
         if (item.reactions != null) {
             Spacer(Modifier.height(4.dp))
-            Box(Modifier.border(1.dp, Color.Black, RoundedCornerShape(12.dp)).padding(8.dp, 2.dp)) {
+            Box(
+                Modifier
+                    .border(1.dp, Color.Black, RoundedCornerShape(12.dp))
+                    .combinedClickable(onClick = onDismissKeyboard, onLongClick = openMessage)
+                    .padding(8.dp, 2.dp),
+            ) {
                 TextMMD(item.reactions, style = MaterialTheme.typography.bodyMedium)
             }
         }
@@ -373,16 +401,21 @@ private fun Composer(
 }
 
 /** A photo inside a bubble, decoded small off the main thread. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BubbleImage(path: String, onClick: () -> Unit) {
+private fun BubbleImage(path: String, onClick: () -> Unit, onLongClick: () -> Unit) {
     val image by produceState<ImageBitmap?>(null, path) { value = withContext(Dispatchers.IO) { decode(path, 480) } }
     val bitmap = image
     if (bitmap == null) {
-        Box(Modifier.size(200.dp, 120.dp))
+        Box(Modifier.size(200.dp, 120.dp).combinedClickable(onClick = onClick, onLongClick = onLongClick))
     } else {
         Image(
             bitmap, stringResource(R.string.photo),
-            Modifier.padding(bottom = 4.dp).widthIn(max = 260.dp).heightIn(max = 320.dp).clickable(onClick = onClick),
+            Modifier
+                .padding(bottom = 4.dp)
+                .widthIn(max = 260.dp)
+                .heightIn(max = 320.dp)
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick),
             contentScale = ContentScale.Fit,
         )
     }
@@ -446,6 +479,8 @@ data class MessageActionsUi(
     val canWrite: Boolean = true,
     /** Our own text, recent enough that Signal still lets it be changed. */
     val canEdit: Boolean = false,
+    /** True when the message has text that can be copied to the clipboard. */
+    val canCopy: Boolean = true,
 )
 
 /** What can be done with one message. A full screen, not a pop-up: overlays ghost on this display. */
@@ -475,7 +510,7 @@ fun MessageScreen(
             ListRow(stringResource(R.string.reply), onClick = onReply) { Icon(Icons.Reply, null, Modifier.size(24.dp)) }
         }
         if (state.canEdit) ListRow(stringResource(R.string.edit), onClick = onEdit)
-        ListRow(stringResource(R.string.copy), onClick = onCopy)
+        if (state.canCopy) ListRow(stringResource(R.string.copy), onClick = onCopy)
         ListRow(stringResource(R.string.delete_for_me), onClick = onDeleteForMe)
         if (state.own && state.canWrite) ListRow(stringResource(R.string.delete_for_everyone), onClick = onDeleteForEveryone)
     }
