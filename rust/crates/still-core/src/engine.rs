@@ -255,6 +255,7 @@ pub struct StillEngine {
     store: StillStore,
     transport: Arc<SignalTransport>,
     attachments_dir: PathBuf,
+    legacy_db_pending_purge: Arc<StdMutex<Option<PathBuf>>>,
     power: Arc<dyn PlatformPower>,
     events: Arc<dyn EngineEventSink>,
     runtime: Runtime,
@@ -287,25 +288,22 @@ impl StillEngine {
         let attachments_dir = attachments_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&attachments_dir).map_err(still_store::StoreError::from)?;
 
-        let mut migrated_from: Option<PathBuf> = None;
         if !db_path.exists()
             && let Some(legacy) = legacy_plaintext_path
             && is_plaintext_sqlite(legacy)
         {
             log::info!("Migrating legacy plaintext Room v12 database to PQ encrypted store");
             migrate_plaintext_to_encrypted(legacy, db_path, &*key)?;
-            migrated_from = Some(legacy.to_path_buf());
+            log::info!("Encrypted store created; legacy plaintext DB retained until first live Signal connection");
         }
 
         let store = StillStore::open(db_path, &*key)?;
 
-        // Only remove legacy plaintext DB files AFTER the new encrypted store opened cleanly.
-        if let Some(legacy) = migrated_from {
-            let _ = std::fs::remove_file(&legacy);
-            let _ = std::fs::remove_file(format!("{}-wal", legacy.display()));
-            let _ = std::fs::remove_file(format!("{}-shm", legacy.display()));
-            log::info!("Legacy plaintext database migrated and removed");
-        }
+        // Retain any legacy plaintext DB until Signal accepts our migrated credentials live;
+        // purge immediately once `ReceiveLoop` reaches `ConnectionState::Connected`.
+        let legacy_pending = legacy_plaintext_path
+            .filter(|p| p.exists())
+            .map(Path::to_path_buf);
 
         // Best-effort migration of any legacy plaintext attachments into AttachmentVault (.stla).
         migrate_legacy_attachments(&store, &attachments_dir);
@@ -322,12 +320,18 @@ impl StillEngine {
             store,
             transport,
             attachments_dir,
+            legacy_db_pending_purge: Arc::new(StdMutex::new(legacy_pending)),
             power,
             events,
             runtime,
             session: StdMutex::new(None),
             link_task: StdMutex::new(None),
         })
+    }
+
+    /// Removes the migrated plaintext `still.db` (`-wal`, `-shm`) once the encrypted store is verified.
+    pub fn purge_legacy_plaintext(&self) {
+        purge_legacy_db_slot(&self.legacy_db_pending_purge);
     }
 
     pub fn libraries_updated() -> &'static str {
@@ -394,6 +398,7 @@ impl StillEngine {
             events: Arc::clone(&self.events),
             runtime_handle: self.runtime.handle().clone(),
             session_slot: Arc::clone(&bridge_slot),
+            legacy_db_pending_purge: Arc::clone(&self.legacy_db_pending_purge),
             prekey_loop_started: StdMutex::new(false),
         });
 
@@ -1416,6 +1421,7 @@ struct EngineBridgeSink {
     events: Arc<dyn EngineEventSink>,
     runtime_handle: tokio::runtime::Handle,
     session_slot: Arc<StdMutex<Option<Arc<RunningSession>>>>,
+    legacy_db_pending_purge: Arc<StdMutex<Option<PathBuf>>>,
     prekey_loop_started: StdMutex<bool>,
 }
 
@@ -1428,10 +1434,11 @@ impl EngineBridgeSink {
 impl EventSink for EngineBridgeSink {
     fn on_connection_state(&self, state: ConnectionState) {
         self.events.on_connection_state(state.label().to_owned());
-        if state == ConnectionState::Connected
-            && let Some(sess) = self.session()
-        {
-            sess.send_notify.notify_one();
+        if state == ConnectionState::Connected {
+            purge_legacy_db_slot(&self.legacy_db_pending_purge);
+            if let Some(sess) = self.session() {
+                sess.send_notify.notify_one();
+            }
         }
     }
 
@@ -1755,6 +1762,18 @@ fn map_thread_summary(row: ThreadListRow, self_aci: Option<&str>) -> ThreadSumma
     }
 }
 
+fn purge_legacy_db_slot(slot: &StdMutex<Option<PathBuf>>) {
+    let Some(legacy) = slot.lock().unwrap().take() else {
+        return;
+    };
+    if legacy.exists() {
+        let _ = std::fs::remove_file(&legacy);
+        let _ = std::fs::remove_file(format!("{}-wal", legacy.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", legacy.display()));
+        log::info!("Purged legacy plaintext database after live Signal authentication");
+    }
+}
+
 fn migrate_legacy_attachments(store: &StillStore, attachments_dir: &Path) {
     let Ok(rows) = store.with_conn(|c| ChatDao::new(c).non_vault_attachments()) else {
         return;
@@ -1919,7 +1938,10 @@ mod tests {
         )
         .expect("open_or_migrate");
 
-        // Legacy plaintext DB and plaintext attachment must be removed; encrypted DB must NOT be plaintext.
+        // Legacy plaintext DB is retained until live Signal auth (`purge_legacy_plaintext`),
+        // while legacy plaintext attachment is immediately vaulted and removed.
+        assert!(legacy_db.exists());
+        engine.purge_legacy_plaintext();
         assert!(!legacy_db.exists());
         assert!(!legacy_att.exists());
         assert!(enc_db.exists());
