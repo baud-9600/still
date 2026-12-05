@@ -674,7 +674,7 @@ class MainActivity : ComponentActivity() {
             running = true
             scope.launch {
                 withContext(Dispatchers.IO) {
-                    Spike.run { step -> runOnUiThread { lines += CheckLine(step.name, step.ok, step.detail) } }
+                    Spike.run(applicationContext) { step -> runOnUiThread { lines += CheckLine(step.name, step.ok, step.detail) } }
                 }
                 running = false
             }

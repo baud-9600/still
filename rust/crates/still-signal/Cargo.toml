@@ -1,0 +1,16 @@
+[package]
+name = "still-signal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libsignal-account-keys.workspace = true
+libsignal-core.workspace = true
+libsignal-net.workspace = true
+libsignal-net-chat.workspace = true
+libsignal-protocol.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+zkgroup.workspace = true

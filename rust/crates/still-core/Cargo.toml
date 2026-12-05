@@ -1,0 +1,11 @@
+[package]
+name = "still-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+still-signal.workspace = true
+still-store.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

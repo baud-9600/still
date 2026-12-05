@@ -1,5 +1,7 @@
 package com.kongeskog.still.bridge
 
+import android.content.Context
+import com.kongeskog.still.bridge.rust.runCoreSelfCheck
 import org.signal.libsignal.net.ChatConnection
 import org.signal.libsignal.net.ChatConnectionListener
 import org.signal.libsignal.net.Network
@@ -10,6 +12,7 @@ import org.signal.libsignal.zkgroup.groups.ClientZkGroupCipher
 import org.signal.libsignal.zkgroup.groups.GroupSecretParams
 import org.whispersystems.signalservice.internal.push.Content
 import org.whispersystems.signalservice.internal.push.DataMessage
+import java.io.File
 import java.util.Optional
 import java.util.concurrent.TimeUnit
 
@@ -23,7 +26,28 @@ object Spike {
     // signal-cli's convention: name the official client version the library tracks.
     private const val USER_AGENT = "Signal-Android/8.35.1 Still/0.0.1"
 
-    fun run(report: (SpikeStep) -> Unit) {
+    fun run(context: Context? = null, report: (SpikeStep) -> Unit) {
+        if (context != null) {
+            step(report, "Rust core (BoltFFI + PQ DB + ZeroAlloc)") {
+                val dbFile = File(context.cacheDir, "still-rust-phase0.db")
+                try {
+                    dbFile.delete()
+                    File("${dbFile.path}-wal").delete()
+                    File("${dbFile.path}-shm").delete()
+                    val diag = DbKeyStore.withKey(context, "still-rust-spike.key") { key ->
+                        runCoreSelfCheck(dbFile.absolutePath, key)
+                    }
+                    check(diag.dbRoundtripOk) { "encrypted DB round-trip failed" }
+                    check(diag.wrongKeyRejected) { "wrong DB key was not rejected" }
+                    check(diag.zeroizingAllocActive) { "ZeroAlloc not active" }
+                    "SQLite ${diag.sqliteVersion} (${diag.codecVersion}, ${diag.cipherSuite}), ML-KEM-1024 ${diag.kyber1024PubBytes}B, ${diag.signalChatHost}"
+                } finally {
+                    dbFile.delete()
+                    File("${dbFile.path}-wal").delete()
+                    File("${dbFile.path}-shm").delete()
+                }
+            }
+        }
         step(report, "Load libsignal, identity key") {
             val pair = IdentityKeyPair.generate()
             "public key ${pair.publicKey.serialize().size} bytes"

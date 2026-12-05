@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/still-sqlite3mc",
+    "crates/still-store",
+    "crates/still-signal",
+    "crates/still-core",
+    "crates/still-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+boltffi = "0.32.1"
+cc = "1"
+hex = "0.4"
+rand = "0.9"
+rusqlite = { version = "0.43.0", default-features = false, features = ["in_gecko", "modern_sqlite", "backup"] }
+sqlite3mc-src = "207.1"
+thiserror = "2"
+zeroize = { version = "1.9", features = ["derive"] }
+zeroizing-alloc = "0.1.1"
+
+# Official Signal libsignal crates pinned to the same release Still tracks (v0.106.1).
+libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.1" }
+libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.1" }
+libsignal-net = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.1" }
+libsignal-net-chat = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.1" }
+libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.1" }
+zkgroup = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.1" }
+
+still-sqlite3mc = { path = "crates/still-sqlite3mc" }
+still-store = { path = "crates/still-store" }
+still-signal = { path = "crates/still-signal" }
+still-core = { path = "crates/still-core" }
+
+# Required by signalapp/libsignal v0.106.1 so boring/boring-sys resolve to Signal's fork.
+[patch.crates-io]
+boring = { git = "https://github.com/signalapp/boring", tag = "signal-v5.3.0" }
+boring-sys = { git = "https://github.com/signalapp/boring", tag = "signal-v5.3.0" }
+
+[profile.dev.package.argon2]
+opt-level = 2
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+
+[profile.release.package.curve25519-dalek]
+overflow-checks = false
+
+[profile.release.package.sha2]
+overflow-checks = false
+
+[profile.release.package.hmac]
+overflow-checks = false

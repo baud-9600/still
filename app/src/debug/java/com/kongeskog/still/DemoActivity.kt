@@ -3,7 +3,18 @@ package com.kongeskog.still
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.kongeskog.still.bridge.Spike
+import com.kongeskog.still.ui.CheckLine
+import com.kongeskog.still.ui.SpikeScreen
 import com.mudita.mmd.ThemeMMD
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.kongeskog.still.ui.AttachmentItem
 import com.kongeskog.still.ui.AttachmentType
 import com.kongeskog.still.ui.BubbleItem
@@ -103,6 +114,19 @@ class DemoActivity : ComponentActivity() {
                         listOf(SearchItem(1, 1, "Ada Lovelace", "Are we still on for the walk tomorrow?", "9:12 AM"), SearchItem(2, 2, "Book club", "Walk first, then coffee", "Thursday")),
                         {}, {}, {},
                     )
+                    "checks" -> {
+                        val lines = remember { mutableStateListOf<CheckLine>() }
+                        var running by remember { mutableStateOf(true) }
+                        LaunchedEffect(Unit) {
+                            withContext(Dispatchers.IO) {
+                                Spike.run(applicationContext) { step ->
+                                    runOnUiThread { lines += CheckLine(step.name, step.ok, step.detail) }
+                                }
+                            }
+                            running = false
+                        }
+                        SpikeScreen(lines, running, onBack = {}, onRun = {})
+                    }
                     else -> SettingsScreen(SettingsPage.entries.firstOrNull { it.name.equals(screen, true) } ?: SettingsPage.Main, settings, none, {}, {})
                 }
             }

@@ -18,6 +18,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    sourceSets["main"].java.srcDir("src/main/rust-gen")
 }
 
 kotlin { compilerOptions { jvmTarget = JvmTarget.JVM_17 } }

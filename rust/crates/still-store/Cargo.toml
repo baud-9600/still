@@ -1,0 +1,15 @@
+[package]
+name = "still-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hex.workspace = true
+rusqlite.workspace = true
+still-sqlite3mc.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

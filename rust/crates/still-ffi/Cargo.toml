@@ -1,0 +1,15 @@
+[package]
+name = "still-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "still_ffi"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+boltffi.workspace = true
+still-core.workspace = true
+zeroize.workspace = true
+zeroizing-alloc.workspace = true
