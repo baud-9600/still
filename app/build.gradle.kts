@@ -20,6 +20,7 @@ android {
         targetSdk = 31 // the Kompakt runs Android 12
         versionCode = 6
         versionName = "0.1.4"
+        manifestPlaceholders["appLabel"] = "Still"
         // The phone is arm64. `-Pemulator` adds x86_64 for the desktop emulator only.
         ndk { abiFilters += if (project.hasProperty("emulator")) listOf("arm64-v8a", "x86_64") else listOf("arm64-v8a") }
     }
@@ -43,6 +44,8 @@ android {
         debug {
             // Its own package, so a debug build never collides with, or touches the data of, the real app.
             applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["appLabel"] = "Still Debug"
         }
         release {
             // R8 matters here: unminified Compose is noticeably slow on this hardware.
@@ -50,6 +53,15 @@ android {
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
             signingConfig = signingConfigs.findByName("local") ?: signingConfigs.getByName("debug")
+        }
+        create("preview") {
+            // R8-minified side-by-side build (`com.kongeskog.still.rust`, "Still (Rust)") for
+            // full-speed testing on the Kompakt without touching the production `com.kongeskog.still` install.
+            initWith(getByName("release"))
+            applicationIdSuffix = ".rust"
+            versionNameSuffix = "-rust"
+            manifestPlaceholders["appLabel"] = "Still (Rust)"
+            matchingFallbacks += listOf("release")
         }
     }
     compileOptions {

@@ -199,7 +199,11 @@ class SignalClient private constructor(private val context: Context) {
         override fun onLinkState(state: FfiLinkState) {
             val mapped = when (state) {
                 FfiLinkState.Connecting -> LinkState.Connecting
-                is FfiLinkState.ShowCode -> LinkState.ShowCode(state.url)
+                is FfiLinkState.ShowCode -> {
+                    // Preserved for `tools/show-link-code.sh` (ephemeral public-key QR URL, no PII).
+                    Log.i("StillLink", "Link code: ${state.url}")
+                    LinkState.ShowCode(state.url)
+                }
                 FfiLinkState.Registering -> LinkState.Registering
                 FfiLinkState.Linked -> LinkState.Linked
                 is FfiLinkState.Failed -> LinkState.Failed(state.reason)
@@ -207,6 +211,7 @@ class SignalClient private constructor(private val context: Context) {
             if (mapped == LinkState.Linked) {
                 scope.launch {
                     load()
+                    _account.value?.let { Log.i("StillLink", "Linked as device ${it.deviceId}") }
                     _linkState.value = mapped
                 }
             } else {
@@ -501,7 +506,7 @@ class SignalClient private constructor(private val context: Context) {
 
     // --- Secondary Device Linking ---
 
-    fun startLinking(deviceName: String = "Still") {
+    fun startLinking(deviceName: String = if (context.packageName != "com.kongeskog.still") "Still (Rust)" else "Still") {
         scope.launch(Dispatchers.IO) { core().startLinking(deviceName) }
     }
 
