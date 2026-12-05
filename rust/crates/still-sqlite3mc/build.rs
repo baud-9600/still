@@ -8,7 +8,7 @@ fn main() {
     let mut build = cc::Build::new();
     build
         .file(&c_file)
-        .include(&src_dir)
+        .include(src_dir)
         // Enable SQLite3MultipleCiphers encryption codec (pure C, no OpenSSL dependency -> no BoringSSL symbol clash).
         .define("SQLITE_HAS_CODEC", "1")
         // Scrub deleted records and freed pages on disk.

@@ -146,7 +146,7 @@ impl AttachmentVault {
     }
 
     /// Streams decryption & authentication from `reader` into `writer`.
-    pub fn decrypt_to_writer<R: Read, W: Write>(&self, mut reader: R, mut writer: W) -> Result<()> {
+    pub fn decrypt_to_writer<R: Read, W: Write>(&self, mut reader: R, writer: W) -> Result<()> {
         let mut header = [0u8; HEADER_LEN];
         reader
             .read_exact(&mut header)
@@ -166,65 +166,11 @@ impl AttachmentVault {
         let cipher = Aes256GcmSiv::new_from_slice(&*file_key)
             .map_err(|_| StoreError::Crypto("invalid AES-256-GCM-SIV key length"))?;
 
-        let mut chunk_index: u32 = 0;
-        let max_ct_len = CHUNK_SIZE + GCM_TAG_LEN;
         let mut len_buf = [0u8; 4];
-
-        loop {
-            reader
-                .read_exact(&mut len_buf)
-                .map_err(|_| StoreError::Crypto("unexpected EOF before final attachment chunk"))?;
-            let ct_len = u32::from_be_bytes(len_buf) as usize;
-            if ct_len < GCM_TAG_LEN || ct_len > max_ct_len {
-                return Err(StoreError::Crypto("invalid attachment chunk length"));
-            }
-            let mut ct = vec![0u8; ct_len];
-            reader
-                .read_exact(&mut ct)
-                .map_err(|_| StoreError::Crypto("truncated attachment chunk"))?;
-
-            // Peek whether any byte follows so we verify the final-chunk bit in AAD.
-            let mut next_byte = [0u8; 1];
-            let has_more = match reader.read(&mut next_byte)? {
-                0 => false,
-                1 => true,
-                _ => unreachable!(),
-            };
-            let is_final = !has_more;
-
-            let nonce = make_nonce(&nonce_prefix, chunk_index);
-            let aad = make_aad(&header, chunk_index, is_final);
-            let plain = Zeroizing::new(
-                cipher
-                    .decrypt(
-                        &nonce,
-                        Payload {
-                            msg: &ct,
-                            aad: &aad,
-                        },
-                    )
-                    .map_err(|_| StoreError::Crypto("attachment authentication failed"))?,
-            );
-            writer.write_all(&plain)?;
-
-            if is_final {
-                break;
-            }
-            // Carry the peeked first byte of the next chunk length into the next iteration.
-            let mut rest = [0u8; 3];
-            reader
-                .read_exact(&mut rest)
-                .map_err(|_| StoreError::Crypto("truncated next chunk length"))?;
-            len_buf[0] = next_byte[0];
-            len_buf[1..4].copy_from_slice(&rest);
-
-            // Process subsequent chunks using a tight loop with the carried length.
-            chunk_index = chunk_index
-                .checked_add(1)
-                .ok_or(StoreError::Crypto("attachment chunk index overflow"))?;
-            return self.decrypt_remaining(&cipher, &header, &nonce_prefix, chunk_index, len_buf, reader, writer);
-        }
-        Ok(())
+        reader
+            .read_exact(&mut len_buf)
+            .map_err(|_| StoreError::Crypto("unexpected EOF before final attachment chunk"))?;
+        self.decrypt_remaining(&cipher, &header, &nonce_prefix, 0, len_buf, reader, writer)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1,10 +1,12 @@
-//! Signal protocol & network layer built directly on official `signalapp/libsignal` crates.
-//!
-//! Phase 0 exercises:
-//! - `libsignal-protocol`: Curve25519 identity keypair + post-quantum ML-KEM-1024 (`KyberPreKeyRecord`)
-//!   encapsulation/decapsulation and signature verification.
-//! - `libsignal-account-keys`: `AccountEntropyPool` -> SVR/master key derivation (zeroized).
-//! - `libsignal-net` + `libsignal-net-chat`: production Signal environment & BoringSSL link check.
+//! Signal protocol, wire protobufs, cipher, provisioning, directory, and network transport
+//! built directly on official `signalapp/libsignal` v0.106.1 crates.
+
+pub mod cipher;
+pub mod directory;
+pub mod env;
+pub mod proto;
+pub mod provisioning;
+pub mod transport;
 
 use libsignal_account_keys::AccountEntropyPool;
 use libsignal_protocol::{
@@ -17,6 +19,26 @@ use zeroize::Zeroizing;
 pub enum SignalError {
     #[error("libsignal protocol error: {0}")]
     Protocol(#[from] libsignal_protocol::SignalProtocolError),
+    #[error("curve error: {0}")]
+    Curve(#[from] libsignal_core::curve::CurveError),
+    #[error("protobuf decode error: {0}")]
+    ProtoDecode(#[from] prost::DecodeError),
+    #[error("signal configuration error: {0}")]
+    Config(&'static str),
+    #[error("crypto error: {0}")]
+    Crypto(&'static str),
+    #[error("invalid envelope: {0}")]
+    InvalidEnvelope(&'static str),
+    #[error("connect error: {0}")]
+    Connect(String),
+    #[error("authentication failed (device deregistered)")]
+    AuthFailed,
+    #[error("client version deprecated by Signal")]
+    ClientDeprecated,
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("HTTP {status} from {endpoint}")]
+    HttpStatus { endpoint: &'static str, status: u16 },
     #[error("verification failed: {0}")]
     Verification(&'static str),
 }
@@ -24,8 +46,8 @@ pub enum SignalError {
 pub type Result<T> = std::result::Result<T, SignalError>;
 
 /// Summary returned by [`verify_crypto_and_net`] proving that `libsignal-protocol`,
-/// post-quantum ML-KEM-1024, `libsignal-account-keys`, and `libsignal-net` (BoringSSL)
-/// all link and execute cleanly on the target platform.
+/// post-quantum ML-KEM-1024, `libsignal-account-keys`, `zkgroup`, and `libsignal-net`
+/// (BoringSSL) all link and execute cleanly on the target platform.
 #[derive(Debug, Clone)]
 pub struct SignalSelfCheck {
     pub chat_host: String,
@@ -48,30 +70,30 @@ pub fn verify_crypto_and_net() -> Result<SignalSelfCheck> {
     let kyber_pub = kyber_prekey.public_key()?;
     let kyber_sec = kyber_prekey.secret_key()?;
 
-    // Verify the identity signature over the serialized ML-KEM-1024 public key.
     let pub_bytes = kyber_pub.serialize();
     let sig_valid = identity
         .public_key()
         .verify_signature(&pub_bytes, &kyber_prekey.signature()?);
     if !sig_valid {
-        return Err(SignalError::Verification("Kyber1024 prekey signature invalid"));
+        return Err(SignalError::Verification(
+            "Kyber1024 prekey signature invalid",
+        ));
     }
 
-    // Round-trip ML-KEM-1024 encapsulate -> decapsulate.
     let (sender_secret, ciphertext) = kyber_pub.encapsulate(&mut rng)?;
     let sender_secret = Zeroizing::new(sender_secret.into_vec());
     let receiver_secret = Zeroizing::new(kyber_sec.decapsulate(&ciphertext)?.into_vec());
     if *sender_secret != *receiver_secret {
-        return Err(SignalError::Verification("ML-KEM-1024 shared secret mismatch"));
+        return Err(SignalError::Verification(
+            "ML-KEM-1024 shared secret mismatch",
+        ));
     }
 
     // 2. AccountEntropyPool -> 32-byte SVR/master key derivation.
     let pool = AccountEntropyPool::generate(&mut rng);
     let svr_key = Zeroizing::new(pool.derive_svr_key());
 
-    // 3. Touch `libsignal_core`, `zkgroup`, `libsignal_net_chat`, and `libsignal_net::env::PROD`
-    //    (which references `boring_signal::ssl::SslVersion`) so the full Signal + BoringSSL stack
-    //    is actively linked and verified alongside `sqlite3mc`.
+    // 3. Exercise `zkgroup`, `libsignal-net-chat`, and `libsignal_net::env::PROD` (BoringSSL).
     let _ = libsignal_core::Aci::from_uuid_bytes([0u8; 16]);
     let mut group_rand = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rng, &mut group_rand);
@@ -86,7 +108,11 @@ pub fn verify_crypto_and_net() -> Result<SignalSelfCheck> {
         return Err(SignalError::Verification("zkgroup blob round-trip mismatch"));
     }
     let _ = std::any::type_name::<libsignal_net_chat::ws::OverWs>();
-    let chat_host = libsignal_net::env::PROD.chat_domain_config.connect.hostname.to_string();
+    let chat_host = libsignal_net::env::PROD
+        .chat_domain_config
+        .connect
+        .hostname
+        .to_string();
 
     Ok(SignalSelfCheck {
         chat_host,
@@ -104,7 +130,7 @@ mod tests {
     fn signal_pq_and_net_self_check_passes() {
         let report = verify_crypto_and_net().expect("libsignal self-check");
         assert!(!report.chat_host.is_empty());
-        assert!(report.kyber_pub_len > 1500); // ML-KEM-1024 public key is 1568 bytes (+ type tag)
+        assert!(report.kyber_pub_len > 1500);
         assert_eq!(report.kyber_shared_secret_len, 32);
         assert_eq!(report.svr_key_len, 32);
     }

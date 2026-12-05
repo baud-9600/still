@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 pub use account::AccountDao;
 pub use attachments::AttachmentVault;
 pub use chats::{ChatDao, EnvelopeDao};
-pub use protocol::SignalProtocolStore;
+pub use protocol::{PreKeyDao, SignalProtocolStore};
 
 /// Exact raw symmetric key length (256 bits) required for post-quantum symmetric security.
 pub const DB_KEY_LEN: usize = 32;
@@ -96,7 +96,7 @@ impl StillStore {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
 
-        apply_pq_symmetric_key(&conn, &*root_key)?;
+        apply_pq_symmetric_key(&conn, &root_key)?;
 
         // Fail fast with SQLITE_NOTADB if the key is wrong.
         let _: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
@@ -213,7 +213,7 @@ pub fn migrate_plaintext_to_encrypted(
     let conn = Connection::open(encrypted_path)?;
     let mut key_copy = Zeroizing::new([0u8; DB_KEY_LEN]);
     key_copy.copy_from_slice(raw_key);
-    let hex_key = Zeroizing::new(hex::encode(&*key_copy));
+    let hex_key = Zeroizing::new(hex::encode(*key_copy));
 
     let rekey = Zeroizing::new(format!(
         "PRAGMA journal_mode = DELETE;

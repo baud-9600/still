@@ -710,6 +710,286 @@ impl<'a> ChatDao<'a> {
             .conn
             .execute("DELETE FROM send_log WHERE createdAt < ?1", [before_ms])?)
     }
+
+    // --- Additional EnvelopeProcessor & Directory helpers (1:1 with Room ChatDao) ---
+
+    pub fn count_message(&self, thread_id: i64, sent_at: i64, sender_id: Option<i64>) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM message WHERE threadId = ?1 AND sentAt = ?2 AND senderId IS ?3",
+            params![thread_id, sent_at, sender_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn message(&self, id: i64) -> Result<Option<MessageRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, threadId, senderId, sentAt, receivedAt, body, attachmentCount, status,
+                        expiresIn, expireStartedAt, unread, quoteText, quoteAuthorId, edited,
+                        quoteSentAt, kind, revisionAt
+                 FROM message WHERE id = ?1",
+                [id],
+                row_to_message,
+            )
+            .optional()?)
+    }
+
+    pub fn message_by(&self, sent_at: i64, sender_id: Option<i64>) -> Result<Option<MessageRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, threadId, senderId, sentAt, receivedAt, body, attachmentCount, status,
+                        expiresIn, expireStartedAt, unread, quoteText, quoteAuthorId, edited,
+                        quoteSentAt, kind, revisionAt
+                 FROM message WHERE (sentAt = ?1 OR revisionAt = ?1) AND senderId IS ?2 LIMIT 1",
+                params![sent_at, sender_id],
+                row_to_message,
+            )
+            .optional()?)
+    }
+
+    pub fn thread_of_message(&self, sent_at: i64, sender_id: Option<i64>) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT threadId FROM message WHERE sentAt = ?1 AND senderId IS ?2 LIMIT 1",
+                params![sent_at, sender_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn last_message(&self, thread_id: i64) -> Result<Option<MessageRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, threadId, senderId, sentAt, receivedAt, body, attachmentCount, status,
+                        expiresIn, expireStartedAt, unread, quoteText, quoteAuthorId, edited,
+                        quoteSentAt, kind, revisionAt
+                 FROM message WHERE threadId = ?1 ORDER BY sentAt DESC LIMIT 1",
+                [thread_id],
+                row_to_message,
+            )
+            .optional()?)
+    }
+
+    pub fn delete_message(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM message WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn delete_messages(&self, thread_id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM message WHERE threadId = ?1", [thread_id])?;
+        Ok(())
+    }
+
+    pub fn clear_thread(&self, thread_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread SET lastMessageAt = 0, snippet = NULL, unread = 0 WHERE id = ?1",
+            [thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn edit_message(&self, id: i64, body: Option<&str>, revision_at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE message SET body = ?1, edited = 1, revisionAt = ?2 WHERE id = ?3",
+            params![body, revision_at, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_snippet(&self, thread_id: i64, snippet: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread SET snippet = ?1 WHERE id = ?2",
+            params![snippet, thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_messages_read_up_to(&self, thread_id: i64, up_to: i64, now_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE message
+             SET unread = 0,
+                 expireStartedAt = CASE WHEN expiresIn > 0 AND expireStartedAt IS NULL THEN ?1 ELSE expireStartedAt END
+             WHERE threadId = ?2 AND unread = 1 AND sentAt <= ?3",
+            params![now_ms, thread_id, up_to],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_unread(&self, thread_id: i64) -> Result<i32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM message WHERE threadId = ?1 AND unread = 1",
+            [thread_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn set_thread_unread(&self, thread_id: i64, unread: i32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread SET unread = ?1 WHERE id = ?2",
+            params![unread, thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn raise_status(&self, sent_ats: &[i64], status: i32) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "UPDATE message SET status = ?1
+             WHERE senderId IS NULL AND sentAt = ?2 AND status < ?1 AND status NOT IN (0, 4)",
+        )?;
+        for &ts in sent_ats {
+            stmt.execute(params![status, ts])?;
+        }
+        Ok(())
+    }
+
+    pub fn set_expire_timer(&self, thread_id: i64, seconds: i32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread SET expireTimer = ?1 WHERE id = ?2",
+            params![seconds, thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn raise_timer_version(&self, recipient_id: i64, version: i32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE recipient SET expireTimerVersion = ?1 WHERE id = ?2 AND expireTimerVersion < ?1",
+            params![version, recipient_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_group_stale(&self, thread_id: i64, revision: i32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread SET groupRevision = -1 WHERE id = ?1 AND groupRevision < ?2",
+            params![thread_id, revision],
+        )?;
+        Ok(())
+    }
+
+    pub fn name_of(&self, aci: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT COALESCE(name, profileName, e164) FROM recipient WHERE aci = ?1",
+                [aci],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn thread_id_by_aci(&self, aci: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM thread WHERE recipientId = (SELECT id FROM recipient WHERE aci = ?1)",
+                [aci],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn delete_orphan_reactions(&self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM reaction WHERE messageId NOT IN (SELECT id FROM message)", [])?;
+        Ok(())
+    }
+
+    pub fn orphan_attachment_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT localPath FROM attachment WHERE localPath IS NOT NULL AND messageId NOT IN (SELECT id FROM message)",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_orphan_attachments(&self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM attachment WHERE messageId NOT IN (SELECT id FROM message)", [])?;
+        Ok(())
+    }
+
+    pub fn set_profile_name_if_missing(&self, recipient_id: i64, name: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE recipient SET profileName = ?1 WHERE id = ?2 AND profileName IS NULL",
+            params![name, recipient_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_pins(&self) -> Result<()> {
+        self.conn.execute("UPDATE thread SET pinned = 0", [])?;
+        Ok(())
+    }
+
+    pub fn groups_never_fetched(&self) -> Result<Vec<ThreadRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, recipientId, groupId, groupMasterKey, title, lastMessageAt, snippet, unread,
+                    expireTimer, groupRevision, canEdit, muted, pinned, blocked, archived
+             FROM thread WHERE groupMasterKey IS NOT NULL AND groupRevision < 0",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_thread)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn recipients_needing_profile(&self, before_ms: i64, limit: i64) -> Result<Vec<RecipientRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, aci, pni, e164, name, profileKey, profileName, profileFetchedAt, expireTimerVersion
+             FROM recipient
+             WHERE aci IS NOT NULL AND profileKey IS NOT NULL AND profileFetchedAt < ?1
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![before_ms, limit], row_to_recipient)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_group(
+        &self,
+        thread_id: i64,
+        title: Option<&str>,
+        revision: i32,
+        expire_timer: i32,
+        can_edit: bool,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread SET title = ?1, groupRevision = ?2, expireTimer = ?3, canEdit = ?4 WHERE id = ?5",
+            params![title, revision, expire_timer, can_edit as i32, thread_id],
+        )?;
+        Ok(())
+    }
+}
+
+fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok(MessageRow {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        sender_id: r.get(2)?,
+        sent_at: r.get(3)?,
+        received_at: r.get(4)?,
+        body: r.get(5)?,
+        attachment_count: r.get(6)?,
+        status: r.get(7)?,
+        expires_in: r.get(8)?,
+        expire_started_at: r.get(9)?,
+        unread: r.get::<_, i32>(10)? != 0,
+        quote_text: r.get(11)?,
+        quote_author_id: r.get(12)?,
+        edited: r.get::<_, i32>(13)? != 0,
+        quote_sent_at: r.get(14)?,
+        kind: r.get(15)?,
+        revision_at: r.get(16)?,
+    })
 }
 
 fn row_to_recipient(r: &rusqlite::Row<'_>) -> rusqlite::Result<RecipientRow> {

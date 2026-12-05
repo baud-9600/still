@@ -3248,10 +3248,22 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "still-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "http",
+ "libsignal-account-keys",
+ "libsignal-core",
+ "libsignal-net",
+ "libsignal-protocol",
+ "log",
+ "prost",
+ "rand 0.9.5",
  "still-signal",
  "still-store",
  "thiserror 2.0.21",
+ "tokio",
+ "uuid",
  "zeroize",
+ "zkgroup",
 ]
 
 [[package]]
@@ -3268,13 +3280,35 @@ dependencies = [
 name = "still-signal"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "boring",
+ "bytes",
+ "hex",
+ "hkdf",
+ "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libsignal-account-keys",
  "libsignal-core",
  "libsignal-net",
  "libsignal-net-chat",
  "libsignal-protocol",
+ "log",
+ "prost",
+ "prost-build",
  "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signal-crypto",
+ "subtle",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-boring",
+ "url",
+ "uuid",
  "zeroize",
  "zkgroup",
 ]

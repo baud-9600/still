@@ -5,7 +5,21 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+http.workspace = true
+libsignal-core.workspace = true
+libsignal-net.workspace = true
+libsignal-protocol.workspace = true
+log.workspace = true
+prost.workspace = true
+rand.workspace = true
 still-signal.workspace = true
 still-store.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 zeroize.workspace = true
+zkgroup.workspace = true
+
+[dev-dependencies]
+libsignal-account-keys.workspace = true
+uuid.workspace = true

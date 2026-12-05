@@ -41,6 +41,70 @@ fn db_err(method: &'static str, err: impl std::fmt::Display) -> SignalProtocolEr
     SignalProtocolError::ApplicationCallbackError(method, Box::new(CallbackError(err.to_string())))
 }
 
+/// Borrowed-connection prekey helper for atomic multi-table transactions (e.g. device linking).
+pub struct PreKeyDao<'a> {
+    conn: &'a Connection,
+}
+
+impl<'a> PreKeyDao<'a> {
+    pub fn new(conn: &'a Connection) -> Self {
+        Self { conn }
+    }
+
+    pub fn put_signed_pre_key(
+        &self,
+        account: AccountKind,
+        id: SignedPreKeyId,
+        record: &SignedPreKeyRecord,
+    ) -> Result<()> {
+        let bytes = Zeroizing::new(
+            record
+                .serialize()
+                .map_err(|e| StoreError::InvalidData(e.to_string()))?,
+        );
+        let ts = record
+            .timestamp()
+            .map_err(|e| StoreError::InvalidData(e.to_string()))?
+            .epoch_millis() as i64;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO signed_prekey (account, id, record, timestamp)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![account.as_i32(), u32::from(id) as i64, bytes.as_slice(), ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn put_kyber_pre_key(
+        &self,
+        account: AccountKind,
+        id: KyberPreKeyId,
+        record: &KyberPreKeyRecord,
+        last_resort: bool,
+    ) -> Result<()> {
+        let bytes = Zeroizing::new(
+            record
+                .serialize()
+                .map_err(|e| StoreError::InvalidData(e.to_string()))?,
+        );
+        let ts = record
+            .timestamp()
+            .map_err(|e| StoreError::InvalidData(e.to_string()))?
+            .epoch_millis() as i64;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO kyber_prekey (account, id, record, timestamp, lastResort, staleAt)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            params![
+                account.as_i32(),
+                u32::from(id) as i64,
+                bytes.as_slice(),
+                ts,
+                last_resort as i32
+            ],
+        )?;
+        Ok(())
+    }
+}
+
 /// Persistent implementation of all `libsignal-protocol` storage traits for one identity (ACI or PNI).
 #[derive(Clone)]
 pub struct SignalProtocolStore {
