@@ -122,14 +122,19 @@ To update: raise the `libsignal` tag in `rust/Cargo.toml` (and `ringrtc-android`
 
 ## How it is put together
 
-- `rust/`: the Signal core (`still-sqlite3mc`, `still-store`, `still-signal`, `still-core`,
-  `still-ffi`), built on official `libsignal` Rust crates and bridged to Kotlin via BoltFFI.
-- `signal-bridge`: thin Android shell over the Rust core (foreground service, Android
-  Keystore key wrapping, wake locks, and RingRTC calls). `SignalClient` is the only class
-  the rest of the app uses.
-- `still-ui`: the screens, in Jetpack Compose with Mudita's
+- [`rust/`](rust/README.md): the Signal core ([`still-sqlite3mc`](rust/crates/still-sqlite3mc/README.md),
+  [`still-store`](rust/crates/still-store/README.md),
+  [`still-signal`](rust/crates/still-signal/README.md),
+  [`still-core`](rust/crates/still-core/README.md),
+  [`still-ffi`](rust/crates/still-ffi/README.md)), built on official `libsignal` Rust crates
+  and bridged to Kotlin via BoltFFI.
+- [`signal-bridge/`](signal-bridge/README.md): thin Android shell over the Rust core
+  (foreground service, Android Keystore key wrapping, wake locks, and RingRTC calls).
+  `SignalClient` is the only class the rest of the app uses.
+- [`still-ui/`](still-ui/README.md): the screens, in Jetpack Compose with Mudita's
   [MMD](https://github.com/mudita/MMD) components.
-- `app`: the activity, navigation, and in-memory media viewing and playback.
+- [`app/`](app/README.md): the activity, navigation, and in-memory media viewing and playback.
+- [`tools/`](tools/README.md): release APK signing (`release-apk.sh`) and the desktop QR linking helper.
 
 Calls use Signal's [RingRTC](https://github.com/signalapp/ringrtc).
 
