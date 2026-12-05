@@ -7,12 +7,16 @@
 use std::time::Duration;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD as BASE64, STANDARD_NO_PAD as BASE64_NO_PAD};
+use base64::engine::general_purpose::{
+    STANDARD as BASE64, STANDARD_NO_PAD as BASE64_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
+};
 use bytes::Bytes;
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use http::{HeaderMap, HeaderValue, Method};
-use libsignal_core::Aci;
+use libsignal_core::{Aci, DeviceId};
+use libsignal_net::chat::ChatConnection;
+use libsignal_net_chat::api::Auth;
 use libsignal_protocol::{
     GenericSignedPreKey, IdentityKeyPair, KeyPair, KyberPreKeyRecord, PublicKey,
     SignedPreKeyRecord,
@@ -371,6 +375,205 @@ pub async fn register_secondary_device(
     Ok(parsed.device_id)
 }
 
+// --- Primary-side linked device management & Signal Desktop linking ---
+
+/// One device entry returned by the Signal server for this account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteLinkedDevice {
+    pub id: u8,
+    pub encrypted_name: Vec<u8>,
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyDeviceListResponse {
+    #[serde(default)]
+    devices: Vec<LegacyDeviceEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyDeviceEntry {
+    id: u32,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    last_seen: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProvisioningCodeResponse {
+    verification_code: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ProvisioningEnvelopeBody<'a> {
+    body: &'a str,
+}
+
+/// Parses a Signal `sgnl://linkdevice?uuid=...&pub_key=...` QR URI shown by Signal Desktop or
+/// another secondary device.
+pub fn parse_link_uri(uri: &str) -> Result<(String, PublicKey)> {
+    let parsed =
+        url::Url::parse(uri.trim()).map_err(|_| SignalError::Crypto("invalid link URI"))?;
+    if parsed.scheme() != "sgnl" || parsed.host_str() != Some("linkdevice") {
+        return Err(SignalError::Crypto("not a Signal linkdevice URI"));
+    }
+    let mut uuid: Option<String> = None;
+    let mut pub_key_b64: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "uuid" if !v.trim().is_empty() => uuid = Some(v.into_owned()),
+            "pub_key" if !v.trim().is_empty() => pub_key_b64 = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    let device_id = uuid.ok_or(SignalError::Crypto("link URI missing uuid"))?;
+    let pub_key_raw = pub_key_b64.ok_or(SignalError::Crypto("link URI missing pub_key"))?;
+    let key_bytes = decode_flexible_b64(pub_key_raw.trim())
+        .ok_or(SignalError::Crypto("link URI invalid base64 pub_key"))?;
+    let pub_key = PublicKey::deserialize(&key_bytes)?;
+    Ok((device_id, pub_key))
+}
+
+fn decode_flexible_b64(s: &str) -> Option<Vec<u8>> {
+    BASE64
+        .decode(s)
+        .or_else(|_| BASE64_NO_PAD.decode(s))
+        .or_else(|_| URL_SAFE.decode(s))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(s))
+        .ok()
+}
+
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Lists all devices on the current account via gRPC (`Devices/GetDevices`) with WS REST fallback.
+pub async fn fetch_linked_devices(auth_ws: &ChatConnection) -> Result<Vec<RemoteLinkedDevice>> {
+    if let Some(h2) = auth_ws.shared_h2_connection()
+        && let Ok(devices) = Auth(h2).get_devices().await
+    {
+        return Ok(devices
+            .into_iter()
+            .map(|d| RemoteLinkedDevice {
+                id: u8::from(d.id),
+                encrypted_name: d.encrypted_name,
+                last_seen_ms: d.last_seen.epoch_millis() as i64,
+            })
+            .collect());
+    }
+
+    let reply = SignalTransport::ws_request(
+        auth_ws,
+        Method::GET,
+        "/v1/devices",
+        HeaderMap::new(),
+        None,
+        Duration::from_secs(20),
+    )
+    .await?
+    .ensure_success("/v1/devices")?;
+    let parsed: LegacyDeviceListResponse = serde_json::from_slice(&reply.body)
+        .map_err(|e| SignalError::Transport(format!("parse devices list: {e}")))?;
+    Ok(parsed
+        .devices
+        .into_iter()
+        .filter_map(|d| {
+            let id = u8::try_from(d.id).ok()?;
+            let encrypted_name = d
+                .name
+                .as_deref()
+                .and_then(decode_flexible_b64)
+                .unwrap_or_default();
+            Some(RemoteLinkedDevice {
+                id,
+                encrypted_name,
+                last_seen_ms: d.last_seen,
+            })
+        })
+        .collect())
+}
+
+/// Removes a linked device from the account via gRPC (`Devices/RemoveDevice`) with WS REST fallback.
+pub async fn remove_linked_device(auth_ws: &ChatConnection, device_id: DeviceId) -> Result<()> {
+    if let Some(h2) = auth_ws.shared_h2_connection()
+        && Auth(h2).remove_device(device_id).await.is_ok()
+    {
+        return Ok(());
+    }
+    let path = format!("/v1/devices/{}", u8::from(device_id));
+    SignalTransport::ws_request(
+        auth_ws,
+        Method::DELETE,
+        &path,
+        HeaderMap::new(),
+        None,
+        Duration::from_secs(20),
+    )
+    .await?
+    .ensure_success("/v1/devices")?;
+    Ok(())
+}
+
+/// Requests a one-time provisioning verification code from the primary device (`GET /v1/devices/provisioning/code`).
+pub async fn fetch_provisioning_code(auth_ws: &ChatConnection) -> Result<String> {
+    let reply = SignalTransport::ws_request(
+        auth_ws,
+        Method::GET,
+        "/v1/devices/provisioning/code",
+        HeaderMap::new(),
+        None,
+        Duration::from_secs(20),
+    )
+    .await?
+    .ensure_success("/v1/devices/provisioning/code")?;
+    let parsed: ProvisioningCodeResponse = serde_json::from_slice(&reply.body)
+        .map_err(|e| SignalError::Transport(format!("parse provisioning code: {e}")))?;
+    if parsed.verification_code.is_empty() {
+        return Err(SignalError::Transport("empty provisioning verification code".into()));
+    }
+    Ok(parsed.verification_code)
+}
+
+/// Delivers an encrypted [`ProvisionEnvelope`] to a waiting secondary device (`PUT /v1/provisioning/{id}`).
+pub async fn send_provisioning_message(
+    auth_ws: &ChatConnection,
+    device_identifier: &str,
+    envelope: &ProvisionEnvelope,
+) -> Result<()> {
+    let b64 = BASE64.encode(envelope.encode_to_vec());
+    let json = serde_json::to_vec(&ProvisioningEnvelopeBody { body: &b64 })
+        .map_err(|e| SignalError::Transport(format!("serialize provisioning body: {e}")))?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let path = format!("/v1/provisioning/{}", encode_path_segment(device_identifier));
+    SignalTransport::ws_request(
+        auth_ws,
+        Method::PUT,
+        &path,
+        headers,
+        Some(Bytes::from(json)),
+        Duration::from_secs(20),
+    )
+    .await?
+    .ensure_success("/v1/provisioning")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +597,14 @@ mod tests {
         let uri = build_link_uri("abc+123==", secondary.public_key(), true);
         assert!(uri.starts_with("sgnl://linkdevice?uuid=abc%2B123%3D%3D&pub_key="));
         assert!(uri.ends_with("&capabilities=transfer"));
+
+        let (parsed_uuid, parsed_key) = parse_link_uri(&uri).unwrap();
+        assert_eq!(parsed_uuid, "abc+123==");
+        assert_eq!(parsed_key, *secondary.public_key());
+
+        assert!(parse_link_uri("https://example.com").is_err());
+        assert!(parse_link_uri("sgnl://linkdevice?uuid=abc&pub_key=not_a_key").is_err());
+        assert_eq!(encode_path_segment("abc+123/=="), "abc%2B123%2F%3D%3D");
 
         let enc_name = encrypt_device_name(b"Still", &secondary).unwrap();
         let dec_name = decrypt_device_name(&enc_name, &secondary).unwrap();

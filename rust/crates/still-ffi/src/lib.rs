@@ -228,6 +228,25 @@ pub enum FfiLinkState {
 
 #[data]
 #[derive(Clone, Debug)]
+pub struct FfiLinkedDevice {
+    pub id: i32,
+    pub name: String,
+    pub last_seen: i64,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub enum FfiLinkDeviceOutcome {
+    Linked,
+    BadCode,
+    LimitReached,
+    NotPrimary,
+    NotConnected,
+    Failed { reason: String },
+}
+
+#[data]
+#[derive(Clone, Debug)]
 pub struct FfiCallPeerInfo {
     pub aci: String,
     pub thread_id: i64,
@@ -739,6 +758,39 @@ impl StillCore {
 
     pub fn become_main_device(&self) -> Option<String> {
         self.inner.become_main_device()
+    }
+
+    pub fn linked_devices(&self) -> Option<Vec<FfiLinkedDevice>> {
+        self.inner.linked_devices().map(|list| {
+            list.into_iter()
+                .map(|d| FfiLinkedDevice {
+                    id: d.id,
+                    name: d.name,
+                    last_seen: d.last_seen,
+                })
+                .collect()
+        })
+    }
+
+    pub fn remove_linked_device(&self, device_id: i32) -> bool {
+        self.inner.remove_linked_device(device_id)
+    }
+
+    pub fn link_other_device(&self, code: String) -> FfiLinkDeviceOutcome {
+        match self.inner.link_other_device(&code) {
+            still_core::linking::LinkDeviceOutcome::Linked => FfiLinkDeviceOutcome::Linked,
+            still_core::linking::LinkDeviceOutcome::BadCode => FfiLinkDeviceOutcome::BadCode,
+            still_core::linking::LinkDeviceOutcome::LimitReached => {
+                FfiLinkDeviceOutcome::LimitReached
+            }
+            still_core::linking::LinkDeviceOutcome::NotPrimary => FfiLinkDeviceOutcome::NotPrimary,
+            still_core::linking::LinkDeviceOutcome::NotConnected => {
+                FfiLinkDeviceOutcome::NotConnected
+            }
+            still_core::linking::LinkDeviceOutcome::Failed(reason) => {
+                FfiLinkDeviceOutcome::Failed { reason }
+            }
+        }
     }
 
     // --- RingRTC Calling Bridge ---

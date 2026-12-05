@@ -1471,6 +1471,47 @@ impl StillEngine {
             .err()
     }
 
+    /// Lists other devices attached to this account, or `None` if disconnected / server error.
+    pub fn linked_devices(&self) -> Option<Vec<linking::LinkedDeviceInfo>> {
+        let sess = self.running_session()?;
+        let store = self.store.clone();
+        self.runtime.block_on(async move {
+            let auth_ws = sess.receive_loop.active_connection().await?;
+            linking::list_linked_devices(&auth_ws, &store).await.ok()
+        })
+    }
+
+    /// Removes another device from this account (only allowed from device 1).
+    pub fn remove_linked_device(&self, device_id: i32) -> bool {
+        let Some(sess) = self.running_session() else {
+            return false;
+        };
+        let store = self.store.clone();
+        self.runtime.block_on(async move {
+            let Some(auth_ws) = sess.receive_loop.active_connection().await else {
+                return false;
+            };
+            linking::unlink_device(&auth_ws, &store, device_id)
+                .await
+                .unwrap_or(false)
+        })
+    }
+
+    /// Links another device (such as Signal Desktop) from this primary device using a scanned QR URI.
+    pub fn link_other_device(&self, qr_text: &str) -> linking::LinkDeviceOutcome {
+        let Some(sess) = self.running_session() else {
+            return linking::LinkDeviceOutcome::NotConnected;
+        };
+        let store = self.store.clone();
+        let qr = qr_text.to_owned();
+        self.runtime.block_on(async move {
+            let Some(auth_ws) = sess.receive_loop.active_connection().await else {
+                return linking::LinkDeviceOutcome::NotConnected;
+            };
+            linking::link_other_device(&auth_ws, &store, &qr).await
+        })
+    }
+
     // --- RingRTC Calling Bridge ---
 
     pub fn call_peer_for_thread(&self, thread_id: i64) -> Result<Option<CallPeerInfo>> {

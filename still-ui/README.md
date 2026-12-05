@@ -13,6 +13,7 @@ data classes and callbacks.
 | [`ChatScreens.kt`](src/main/java/com/kongeskog/still/ui/ChatScreens.kt) | `ConversationListScreen`, `ConversationScreen` (composer, voice recording bar, bubbles, reactions, quotes), `PhotoScreen`, `MessageScreen`, `CallScreen`, and `AttachmentMedia` in-memory `.stla` bitmap decoding. |
 | [`MoreScreens.kt`](src/main/java/com/kongeskog/still/ui/MoreScreens.kt) | `ContactsScreen`, `NewGroupScreen`, `DetailsScreen`, `MemberScreen`, `TimerScreen`, `RenameScreen`, `SafetyNumberScreen`, `SearchScreen`, `SettingsScreen`, and `ConfirmScreen`. |
 | [`LinkScreens.kt`](src/main/java/com/kongeskog/still/ui/LinkScreens.kt) | `WelcomeScreen` and `LinkScreen` (QR code rendering for secondary device linking). |
+| [`ScanScreen.kt`](src/main/java/com/kongeskog/still/ui/ScanScreen.kt) & [`Scanner.kt`](src/main/java/com/kongeskog/still/ui/Scanner.kt) | Monochrome CameraX + ZXing QR scanner for linking Signal Desktop from the main device. |
 | [`SpikeScreen.kt`](src/main/java/com/kongeskog/still/ui/SpikeScreen.kt) | Library self-check diagnostic list (`SpikeScreen`). |
 
 ## E Ink design rules

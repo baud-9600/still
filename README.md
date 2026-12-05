@@ -38,6 +38,7 @@ Taken on an emulator with made-up conversations, in greyscale as the Kompakt sho
 - Notifications, typing indicators, read receipts
 - Mute, pin, archive, block, safety numbers, search
 - Message history transferred from the official app when you link
+- Link and remove secondary devices (such as Signal Desktop) when Still is your main device
 
 It looks and behaves like Mudita's own Messages app: white screen, no animation, plain rows.
 
@@ -45,7 +46,6 @@ It looks and behaves like Mudita's own Messages app: white screen, no animation,
 
 - Video calls, group calls, stories, payments
 - Media in transferred history (old photos show as the word "Photo")
-- Link Signal Desktop or another device to Still
 - Edit your profile name or photo
 - Keep Signal's encrypted cloud copy of your contacts and settings up to date
 - Run on anything but the Kompakt. It may work on other Android 12+ phones, but nothing else

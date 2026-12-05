@@ -6,6 +6,7 @@ import com.kongeskog.still.bridge.rust.FfiAttachmentKind
 import com.kongeskog.still.bridge.rust.FfiChatMessage
 import com.kongeskog.still.bridge.rust.FfiEventCallback
 import com.kongeskog.still.bridge.rust.FfiIncomingCall
+import com.kongeskog.still.bridge.rust.FfiLinkDeviceOutcome
 import com.kongeskog.still.bridge.rust.FfiLinkState
 import com.kongeskog.still.bridge.rust.FfiMessageNotification
 import com.kongeskog.still.bridge.rust.FfiSettings
@@ -99,6 +100,9 @@ data class ChatAttachment(val id: Long, val kind: AttachmentKind, val path: Stri
 
 /** What the app may know about the signed-in account. */
 data class AccountInfo(val number: String?, val deviceId: Int)
+
+/** One other device on the account, as the Linked devices screen lists it. */
+data class LinkedDevice(val id: Int, val name: String, val lastSeen: Long)
 
 /**
  * The only door into the Signal layer for the rest of the app. Backed entirely by Still's
@@ -351,6 +355,41 @@ class SignalClient private constructor(private val context: Context) {
             "Something went wrong. Nothing was changed."
         }
     }
+
+    /**
+     * Adds the device named by a scanned `sgnl://linkdevice` code, from this phone as the
+     * account's main device. Returns null on success, otherwise a reason to show.
+     */
+    suspend fun linkDevice(code: String): String? = withContext(Dispatchers.IO) {
+        try {
+            when (val outcome = core().linkOtherDevice(code)) {
+                FfiLinkDeviceOutcome.Linked -> null
+                FfiLinkDeviceOutcome.BadCode -> "That is not a Signal link code."
+                FfiLinkDeviceOutcome.LimitReached -> "Signal has no room for another device."
+                FfiLinkDeviceOutcome.NotPrimary -> "Only the main device can link another device."
+                FfiLinkDeviceOutcome.NotConnected -> "Not connected."
+                is FfiLinkDeviceOutcome.Failed -> "Linking failed (${outcome.reason})."
+            }
+        } catch (e: Exception) {
+            Log.w("StillLink", "Linking another device failed: ${e.javaClass.simpleName}")
+            "Linking failed."
+        }
+    }
+
+    /** The other devices on the account, or null when they could not be read. */
+    suspend fun linkedDevices(): List<LinkedDevice>? = withContext(Dispatchers.IO) {
+        runCatching {
+            core().linkedDevices()?.map { LinkedDevice(it.id, it.name, it.lastSeen) }
+        }.getOrNull()
+    }
+
+    /** Removes one of them. False when the server refused or could not be asked. */
+    suspend fun removeLinkedDevice(deviceId: Int): Boolean = withContext(Dispatchers.IO) {
+        runCatching { core().removeLinkedDevice(deviceId) }.getOrDefault(false)
+    }
+
+    /** True when this phone is the account's main device and may add or remove others. */
+    val isMainDevice: Boolean get() = _account.value?.deviceId == 1
 
     /** True once this build is old enough that Signal may soon stop accepting it. */
     val updateDue: Boolean
