@@ -2,8 +2,10 @@
 .kotlin/
 build/
 **/build/
+dist/
 local.properties
 *.keystore
+*.lineage
 *.apk
 tools/link-code.html
 rust/target/
