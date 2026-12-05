@@ -71,6 +71,9 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 #[derive(Clone)]
 pub struct StillStore {
     conn: Arc<Mutex<Connection>>,
+    /// Serializes multi-step `libsignal-protocol` session/ratchet operations across tasks
+    /// (lock order is strictly `session_lock` before `conn`).
+    session_lock: Arc<Mutex<()>>,
     root_key: Zeroizing<[u8; DB_KEY_LEN]>,
 }
 
@@ -95,6 +98,7 @@ impl StillStore {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
 
         apply_pq_symmetric_key(&conn, &root_key)?;
 
@@ -102,7 +106,8 @@ impl StillStore {
         let _: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
 
         conn.execute_batch(
-            "PRAGMA secure_delete = ON;
+            "PRAGMA memory_security = 1;
+             PRAGMA secure_delete = ON;
              PRAGMA temp_store = MEMORY;
              PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;",
@@ -112,8 +117,15 @@ impl StillStore {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            session_lock: Arc::new(Mutex::new(())),
             root_key,
         })
+    }
+
+    /// Acquires the process-wide Signal session lock to serialize multi-step `libsignal-protocol`
+    /// encrypt/decrypt/prekey/archive operations and prevent Double Ratchet state races.
+    pub fn session_lock(&self) -> Result<MutexGuard<'_, ()>> {
+        self.session_lock.lock().map_err(|_| StoreError::Poisoned)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -217,26 +229,58 @@ pub fn migrate_plaintext_to_encrypted(
     }
 
     let tmp_path = encrypted_path.with_extension("db.migrating");
-    let _ = std::fs::remove_file(&tmp_path);
-    let _ = std::fs::remove_file(format!("{}-wal", tmp_path.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", tmp_path.display()));
+    let remove_tmp_files = |p: &Path| {
+        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(format!("{}-wal", p.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", p.display()));
+        let _ = std::fs::remove_file(format!("{}-journal", p.display()));
+    };
+    remove_tmp_files(&tmp_path);
+
+    struct TmpCleanup<'a>(&'a Path, bool);
+    impl Drop for TmpCleanup<'_> {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = std::fs::remove_file(self.0);
+                let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+                let _ = std::fs::remove_file(format!("{}-journal", self.0.display()));
+            }
+        }
+    }
+    let mut cleanup_guard = TmpCleanup(&tmp_path, false);
 
     // Create a consistent, WAL-consolidated copy while keeping the original strictly read-only.
     {
         let src = Connection::open_with_flags(plaintext_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        src.busy_timeout(std::time::Duration::from_secs(5))?;
+        let src_ver: i32 = src.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if src_ver <= 0 {
+            return Err(StoreError::Schema(format!(
+                "refusing to migrate uninitialized plaintext database (user_version={src_ver})"
+            )));
+        }
         let mut copy = Connection::open(&tmp_path)?;
+        copy.busy_timeout(std::time::Duration::from_secs(5))?;
         let backup = rusqlite::backup::Backup::new(&src, &mut copy)?;
-        backup.step(-1)?;
+        backup.run_to_completion(100, std::time::Duration::from_millis(50), None)?;
+        if backup.progress().remaining != 0 {
+            return Err(StoreError::Schema("incomplete plaintext database backup".into()));
+        }
     }
 
-    // Encrypt the copy in place with SQLCipher v4 (AES-256-CBC + HMAC-SHA512).
+    // Normalize page size to 4096 (required by SQLCipher v4 `legacy = 4`) and encrypt in place.
     let conn = Connection::open(&tmp_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let mut key_copy = Zeroizing::new([0u8; DB_KEY_LEN]);
     key_copy.copy_from_slice(raw_key);
     let hex_key = Zeroizing::new(hex::encode(*key_copy));
 
     let rekey = Zeroizing::new(format!(
-        "PRAGMA journal_mode = DELETE;
+        "PRAGMA memory_security = 1;
+         PRAGMA journal_mode = DELETE;
+         PRAGMA page_size = 4096;
+         VACUUM;
          PRAGMA cipher = 'sqlcipher';
          PRAGMA legacy = 4;
          PRAGMA hmac_use = 1;
@@ -259,8 +303,10 @@ pub fn migrate_plaintext_to_encrypted(
     }
     let _ = std::fs::remove_file(format!("{}-wal", tmp_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", tmp_path.display()));
+    let _ = std::fs::remove_file(format!("{}-journal", tmp_path.display()));
 
     std::fs::rename(&tmp_path, encrypted_path)?;
+    cleanup_guard.1 = true;
     Ok(())
 }
 
@@ -765,5 +811,112 @@ mod tests {
 
         let _ = fs::remove_file(&att_path);
         cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn identity_key_change_requires_approval_before_sending_and_touch_thread_is_monotonic() {
+        use libsignal_protocol::{Direction, IdentityChange, IdentityKeyStore};
+        block_on(async {
+            let db_path = temp_path("trust_monotonic");
+            let mut key = [0u8; DB_KEY_LEN];
+            rand::rng().fill_bytes(&mut key);
+            let store = StillStore::open(&db_path, &key).unwrap();
+            let mut proto = store.protocol_store(AccountKind::Aci);
+            let mut rng = rand::rng();
+
+            let peer = ProtocolAddress::new(
+                "cccccccc-cccc-cccc-cccc-cccccccccccc".into(),
+                DeviceId::new(1).unwrap(),
+            );
+            let id1 = IdentityKeyPair::generate(&mut rng);
+            let id2 = IdentityKeyPair::generate(&mut rng);
+
+            // First-seen key is trusted on save.
+            assert_eq!(
+                proto.save_identity(&peer, id1.identity_key()).await.unwrap(),
+                IdentityChange::NewOrUnchanged
+            );
+            assert!(
+                proto
+                    .is_trusted_identity(&peer, id1.identity_key(), Direction::Sending)
+                    .await
+                    .unwrap()
+            );
+
+            // A changed identity key is persisted as untrusted (trust = 1) and rejected for Sending.
+            assert_eq!(
+                proto.save_identity(&peer, id2.identity_key()).await.unwrap(),
+                IdentityChange::ReplacedExisting
+            );
+            assert!(
+                !proto
+                    .is_trusted_identity(&peer, id2.identity_key(), Direction::Sending)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                proto
+                    .is_trusted_identity(&peer, id2.identity_key(), Direction::Receiving)
+                    .await
+                    .unwrap()
+            );
+
+            // Explicit approval restores Sending trust.
+            proto
+                .force_save_identity(peer.name(), id2.identity_key())
+                .unwrap();
+            assert!(
+                proto
+                    .is_trusted_identity(&peer, id2.identity_key(), Direction::Sending)
+                    .await
+                    .unwrap()
+            );
+
+            // touch_thread must never overwrite a newer snippet/timestamp with an out-of-order older one.
+            store
+                .transaction(|conn| {
+                    let dao = ChatDao::new(conn);
+                    let rid = dao.insert_recipient(&RecipientRow {
+                        id: 0,
+                        aci: Some("dddddddd-dddd-dddd-dddd-dddddddddddd".into()),
+                        pni: None,
+                        e164: None,
+                        name: None,
+                        profile_name: Some("Peer".into()),
+                        profile_key: None,
+                        profile_fetched_at: 0,
+                        expire_timer_version: 1,
+                    })?;
+                    let tid = dao.insert_thread(&ThreadRow {
+                        id: 0,
+                        recipient_id: Some(rid),
+                        group_id: None,
+                        group_master_key: None,
+                        title: None,
+                        last_message_at: 0,
+                        snippet: None,
+                        unread: 0,
+                        expire_timer: 0,
+                        group_revision: -1,
+                        can_edit: false,
+                        muted: false,
+                        pinned: false,
+                        blocked: false,
+                        archived: false,
+                    })?;
+                    dao.touch_thread(tid, 5000, Some("Newest"), 1)?;
+                    dao.touch_thread(tid, 2000, Some("Older"), 1)?;
+                    let t = dao.thread(tid)?.unwrap();
+                    assert_eq!(t.last_message_at, 5000);
+                    assert_eq!(t.snippet.as_deref(), Some("Newest"));
+                    assert_eq!(t.unread, 2);
+                    Ok(())
+                })
+                .unwrap();
+
+            drop(proto);
+            drop(store);
+            cleanup_db(&db_path);
+        });
     }
 }

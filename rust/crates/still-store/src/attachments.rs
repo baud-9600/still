@@ -56,20 +56,70 @@ impl AttachmentVault {
         file_key
     }
 
-    /// Encrypts `plaintext` into a self-authenticating `STLA` v1 file at `path` (atomic write via `.tmp`).
+    /// Encrypts `plaintext` into a self-authenticating `STLA` v1 file at `path` (atomic write via unique `.tmp`).
     pub fn write_encrypted(&self, path: impl AsRef<Path>, plaintext: &[u8]) -> Result<()> {
         let path = path.as_ref();
-        let tmp = path.with_extension("stla.tmp");
-        let mut out = File::create(&tmp)?;
-        let res = self.encrypt_reader(plaintext, &mut out);
+        let tmp = unique_tmp_path(path);
+        let res = (|| -> Result<()> {
+            let mut out = File::create(&tmp)?;
+            self.encrypt_reader(plaintext, &mut out)?;
+            out.sync_all()?;
+            drop(out);
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
         if res.is_err() {
             let _ = fs::remove_file(&tmp);
-            return res;
         }
-        out.sync_all()?;
-        drop(out);
-        fs::rename(&tmp, path)?;
-        Ok(())
+        res
+    }
+
+    /// Streams encryption from a file at `src` into an `STLA` v1 file at `dst`, returning the
+    /// plaintext byte count (avoiding whole-file RAM buffering for large attachments).
+    pub fn encrypt_file(&self, src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<u64> {
+        let src = src.as_ref();
+        let dst = dst.as_ref();
+        let plain_len = fs::metadata(src)?.len();
+        let tmp = unique_tmp_path(dst);
+        let res = (|| -> Result<()> {
+            let input = File::open(src)?;
+            let mut out = File::create(&tmp)?;
+            self.encrypt_reader(input, &mut out)?;
+            out.sync_all()?;
+            drop(out);
+            fs::rename(&tmp, dst)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res.map(|()| plain_len)
+    }
+
+    /// Streams decryption & authentication from an `STLA` v1 file at `src` into `dst` atomically,
+    /// deleting any partial temp output if authentication fails.
+    pub fn decrypt_file(&self, src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<()> {
+        let src = src.as_ref();
+        let dst = dst.as_ref();
+        if let Some(parent) = dst.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = unique_tmp_path(dst);
+        let res = (|| -> Result<()> {
+            let mut input = File::open(src)?;
+            let mut out = File::create(&tmp)?;
+            self.decrypt_to_writer(&mut input, &mut out)?;
+            out.sync_all()?;
+            drop(out);
+            fs::rename(&tmp, dst)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
     }
 
     /// Reads and authenticates an `STLA` v1 attachment file at `path`, returning zeroizing plaintext.
@@ -196,7 +246,7 @@ impl AttachmentVault {
                 .map_err(|_| StoreError::Crypto("truncated attachment chunk"))?;
 
             let mut next_byte = [0u8; 1];
-            let has_more = reader.read(&mut next_byte)? > 0;
+            let has_more = read_one_retry_eintr(&mut reader, &mut next_byte)? > 0;
             let is_final = !has_more;
 
             let nonce = make_nonce(nonce_prefix, chunk_index);
@@ -230,12 +280,31 @@ impl AttachmentVault {
     }
 }
 
+fn unique_tmp_path(target: &Path) -> std::path::PathBuf {
+    let mut suffix = [0u8; 8];
+    rand::rng().fill_bytes(&mut suffix);
+    let mut os = target.as_os_str().to_os_string();
+    os.push(format!(".{}.tmp", hex::encode(suffix)));
+    std::path::PathBuf::from(os)
+}
+
+fn read_one_retry_eintr<R: Read>(reader: &mut R, buf: &mut [u8; 1]) -> std::io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
 fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
-        match reader.read(&mut buf[total..])? {
-            0 => break,
-            n => total += n,
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
     Ok(total)

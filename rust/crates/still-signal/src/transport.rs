@@ -147,6 +147,9 @@ impl SignalTransport {
         .map_err(|e| match e {
             libsignal_net::chat::ConnectError::DeviceDeregistered => SignalError::AuthFailed,
             libsignal_net::chat::ConnectError::AppExpired => SignalError::ClientDeprecated,
+            libsignal_net::chat::ConnectError::RetryLater(rl) => {
+                SignalError::RateLimited(Duration::from_secs(u64::from(rl.retry_after_seconds)))
+            }
             other => SignalError::Connect(other.to_string()),
         })
     }
@@ -392,7 +395,9 @@ impl SignalTransport {
     }
 
     /// Sends a direct TLS 1.3 HTTPS request pinned to Signal's root certificates
-    /// (used for `storage.signal.org`, `/v1/devices/link`, and `/v2/groups`).
+    /// Sends a direct TLS 1.3 HTTPS request pinned to Signal's root certificates
+    /// (used for `storage.signal.org`, `/v1/devices/link`, and `/v2/groups`) with a default
+    /// 16 MiB response body cap.
     pub async fn https_request(
         &self,
         host: &str,
@@ -401,6 +406,23 @@ impl SignalTransport {
         extra_headers: HeaderMap,
         body: Option<Bytes>,
         timeout: Duration,
+    ) -> Result<HttpReply> {
+        self.https_request_bounded(host, method, path, extra_headers, body, timeout, 16 * 1024 * 1024)
+            .await
+    }
+
+    /// Sends a direct TLS 1.3 HTTPS request pinned to Signal's root certificates, enforcing
+    /// `max_bytes` while streaming the response body to prevent OOM on oversized payloads.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn https_request_bounded(
+        &self,
+        host: &str,
+        method: Method,
+        path: &str,
+        extra_headers: HeaderMap,
+        body: Option<Bytes>,
+        timeout: Duration,
+        max_bytes: usize,
     ) -> Result<HttpReply> {
         tokio::time::timeout(timeout, async {
             let tcp = TcpStream::connect((host, 443))
@@ -441,8 +463,16 @@ impl SignalTransport {
                 .map_err(|e| SignalError::Transport(format!("send request: {e}")))?;
             let status = resp.status();
             let headers = resp.headers().clone();
-            let body = resp
-                .into_body()
+            if let Some(cl) = headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+                && cl > max_bytes
+            {
+                return Err(SignalError::Transport("https response exceeds limit".into()));
+            }
+            let limited = http_body_util::Limited::new(resp.into_body(), max_bytes);
+            let body = limited
                 .collect()
                 .await
                 .map_err(|e| SignalError::Transport(format!("read body: {e}")))?

@@ -175,7 +175,7 @@ mod tests {
         fn on_messages_filed(&self) {
             *self.filed_batches.lock().unwrap() += 1;
         }
-        fn on_undecryptable(&self, _envelope_bytes: Vec<u8>) {
+        fn on_undecryptable(&self, _info: still_signal::cipher::UndecryptableEnvelope) {
             *self.undecryptable.lock().unwrap() += 1;
         }
         fn on_resend_request(

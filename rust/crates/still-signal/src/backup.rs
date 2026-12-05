@@ -226,7 +226,7 @@ impl RawProto {
                 }
                 2 => {
                     let len = read_varint(&mut at)? as usize;
-                    if at + len > bytes.len() {
+                    if at.checked_add(len).is_none_or(|end| end > bytes.len()) {
                         return Err(SignalError::Crypto("truncated length-delimited field"));
                     }
                     let slice = bytes[at..at + len].to_vec();

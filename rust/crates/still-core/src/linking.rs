@@ -334,7 +334,10 @@ pub fn commit_secondary_link(
     prepared: &PreparedSecondaryLink,
     device_id: u32,
 ) -> Result<()> {
-    let next_id = |id: u32| (id + 1) % PREKEY_MAXIMUM_ID;
+    let next_id = |id: u32| {
+        let next = (id + 1) % PREKEY_MAXIMUM_ID;
+        if next == 0 { 1 } else { next }
+    };
 
     store.transaction(|conn| {
         let acct = AccountDao::new(conn);

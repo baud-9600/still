@@ -12,9 +12,8 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use libsignal_net::chat::ChatConnection;
 use still_signal::SignalError;
 use still_signal::backup::{
     RawProto, derive_history_backup_secrets, read_next_backup_frame, verify_and_decompress_backup,
@@ -29,8 +28,10 @@ use still_store::chats::{
     ChatDao, MESSAGE_KIND_NORMAL, MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_FAILED,
     MESSAGE_STATUS_READ, MESSAGE_STATUS_SENT, MessageRow, RecipientRow, ThreadRow,
 };
+use tokio::sync::watch;
 
 use crate::Result;
+use crate::receive::ReceiveLoop;
 
 const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_POLL_ATTEMPTS: usize = 60;
@@ -45,9 +46,14 @@ fn now_millis() -> i64 {
 }
 
 /// Runs a pending history transfer if `history.ephemeral_key` exists in `key_value`.
+///
+/// Survives transient WebSocket reconnects by pulling the active connection from `receive_loop`,
+/// and only clears `history.ephemeral_key` on completion, server decline, corrupt archive, or
+/// exhausting the full 30-minute transfer window (never on a single disconnect or shutdown).
 pub async fn run_if_pending<F>(
     transport: &SignalTransport,
-    auth_ws: &ChatConnection,
+    receive_loop: &ReceiveLoop,
+    mut stop_rx: watch::Receiver<bool>,
     store: &StillStore,
     mut on_progress: F,
 ) where
@@ -68,11 +74,18 @@ pub async fn run_if_pending<F>(
     };
 
     on_progress(Some("Waiting for Signal to send history…"));
-    let Some((cdn, cdn_key)) = poll_for_archive(auth_ws).await else {
-        log::info!("No history transfer archive was offered");
-        clear_history_key(store);
-        on_progress(None);
-        return;
+    let (cdn, cdn_key) = match poll_for_archive(receive_loop, &mut stop_rx).await {
+        PollOutcome::Archive(cdn, key) => (cdn, key),
+        PollOutcome::NotOffered => {
+            log::info!("No history transfer archive was offered");
+            clear_history_key(store);
+            on_progress(None);
+            return;
+        }
+        PollOutcome::Stopped => {
+            on_progress(None);
+            return;
+        }
     };
 
     on_progress(Some("Downloading history…"));
@@ -114,18 +127,56 @@ pub async fn run_if_pending<F>(
     }
 }
 
-async fn poll_for_archive(auth_ws: &ChatConnection) -> Option<(u32, String)> {
-    for _ in 0..MAX_POLL_ATTEMPTS {
-        if let Ok(Some(resp)) = wait_for_transfer_archive(auth_ws, POLL_TIMEOUT_SECS).await {
-            if resp.error.is_some() {
-                return None;
+enum PollOutcome {
+    Archive(u32, String),
+    NotOffered,
+    Stopped,
+}
+
+async fn poll_for_archive(
+    receive_loop: &ReceiveLoop,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> PollOutcome {
+    let mut completed_polls = 0usize;
+    while completed_polls < MAX_POLL_ATTEMPTS {
+        if *stop_rx.borrow() {
+            return PollOutcome::Stopped;
+        }
+        let Some(auth_ws) = receive_loop.active_connection().await else {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = stop_rx.changed() => return PollOutcome::Stopped,
             }
-            if let (Some(cdn), Some(key)) = (resp.cdn, resp.key) {
-                return Some((cdn, key));
+            continue;
+        };
+        let poll_res = tokio::select! {
+            res = wait_for_transfer_archive(&auth_ws, POLL_TIMEOUT_SECS) => res,
+            _ = stop_rx.changed() => return PollOutcome::Stopped,
+        };
+        match poll_res {
+            Ok(Some(resp)) => {
+                if resp.error.is_some() {
+                    return PollOutcome::NotOffered;
+                }
+                if let (Some(cdn), Some(key)) = (resp.cdn, resp.key) {
+                    return PollOutcome::Archive(cdn, key);
+                }
+                completed_polls += 1;
+            }
+            Ok(None) => {
+                // 204 timeout: the server waited POLL_TIMEOUT_SECS cleanly.
+                completed_polls += 1;
+            }
+            Err(_) => {
+                // Transient WS disconnect: wait briefly for reconnect without consuming poll budget.
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = stop_rx.changed() => return PollOutcome::Stopped,
+                }
             }
         }
     }
-    None
+    PollOutcome::NotOffered
 }
 
 fn clear_history_key(store: &StillStore) {
@@ -586,10 +637,14 @@ impl HistoryImport {
         Self { transport, store }
     }
 
-    pub async fn run_if_pending<F>(&self, auth_ws: &ChatConnection, on_progress: F)
-    where
+    pub async fn run_if_pending<F>(
+        &self,
+        receive_loop: &ReceiveLoop,
+        stop_rx: watch::Receiver<bool>,
+        on_progress: F,
+    ) where
         F: FnMut(Option<&str>),
     {
-        run_if_pending(&self.transport, auth_ws, &self.store, on_progress).await;
+        run_if_pending(&self.transport, receive_loop, stop_rx, &self.store, on_progress).await;
     }
 }

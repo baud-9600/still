@@ -154,13 +154,14 @@ pub async fn download_cdn_object(
     let host = cdn_host(cdn_number).ok_or(SignalError::Config("unsupported CDN number"))?;
     let path = remote_id.path();
     let reply = transport
-        .https_request(
+        .https_request_bounded(
             host,
             Method::GET,
             &path,
             HeaderMap::new(),
             None,
             Duration::from_secs(120),
+            max_bytes,
         )
         .await?
         .ensure_success("/attachments/{id}")?;
@@ -230,13 +231,17 @@ pub async fn upload_cdn_object(
                 )
                 .await?;
             if reply.status == http::StatusCode::TOO_MANY_REQUESTS {
-                return Err(SignalError::RateLimited(Duration::from_secs(60)));
+                return Err(SignalError::RateLimited(retry_after_from_headers(&reply.headers)));
             }
             reply.ensure_success("cdn3 upload")?;
         }
         2 => {
             // CDN2 (GCS resumable): POST empty to obtain Location, then PUT bytes.
             let mut start_headers = form_headers;
+            start_headers.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
             start_headers.insert(
                 http::header::CONTENT_LENGTH,
                 HeaderValue::from_static("0"),
@@ -286,7 +291,7 @@ pub async fn upload_cdn_object(
                 )
                 .await?;
             if reply.status == http::StatusCode::TOO_MANY_REQUESTS {
-                return Err(SignalError::RateLimited(Duration::from_secs(60)));
+                return Err(SignalError::RateLimited(retry_after_from_headers(&reply.headers)));
             }
             reply.ensure_success("cdn2 upload")?;
         }
@@ -303,6 +308,16 @@ pub async fn upload_cdn_object(
         cdn_key: form.key,
         upload_timestamp_ms: now_ms,
     })
+}
+
+fn retry_after_from_headers(headers: &HeaderMap) -> Duration {
+    let secs = headers
+        .get(http::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(60)
+        .clamp(5, 3600);
+    Duration::from_secs(secs)
 }
 
 fn path_from_location(location: &str) -> String {

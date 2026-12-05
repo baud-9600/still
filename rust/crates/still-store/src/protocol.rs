@@ -227,9 +227,14 @@ impl SignalProtocolStore {
 
     pub fn remove_kyber_pre_key(&self, id: KyberPreKeyId) -> Result<()> {
         let conn = self.lock_store()?;
+        let kyber_id = u32::from(id) as i64;
         conn.execute(
             "DELETE FROM kyber_prekey WHERE account = ?1 AND id = ?2",
-            params![self.account.as_i32(), u32::from(id) as i64],
+            params![self.account.as_i32(), kyber_id],
+        )?;
+        conn.execute(
+            "DELETE FROM kyber_used WHERE account = ?1 AND kyberId = ?2",
+            params![self.account.as_i32(), kyber_id],
         )?;
         Ok(())
     }
@@ -394,7 +399,8 @@ impl SignalProtocolStore {
         .transpose()
     }
 
-    /// Explicitly accepts and overwrites a remote identity key (e.g., when user retries after a safety number change).
+    /// Explicitly accepts and overwrites a remote identity key (e.g., when user retries after a
+    /// safety number change), marking it trusted (`trust = 0`) and archiving stale sessions.
     pub fn force_save_identity(&self, address_name: &str, key: &IdentityKey) -> Result<()> {
         let conn = self.lock_store()?;
         conn.execute(
@@ -407,6 +413,7 @@ impl SignalProtocolStore {
                 now_millis()
             ],
         )?;
+        archive_sessions_on_conn(&conn, self.account, address_name)?;
         Ok(())
     }
 
@@ -483,7 +490,10 @@ impl SignalProtocolStore {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows.into_iter()
             .map(|(name, dev)| {
-                let device_id = DeviceId::new(dev as u8)
+                let dev_u8 = u8::try_from(dev).map_err(|_| {
+                    StoreError::InvalidData(format!("device id out of range: {dev}"))
+                })?;
+                let device_id = DeviceId::new(dev_u8)
                     .map_err(|e| StoreError::InvalidData(format!("invalid device id {dev}: {e}")))?;
                 Ok(ProtocolAddress::new(name, device_id))
             })
@@ -540,9 +550,16 @@ impl IdentityKeyStore for SignalProtocolStore {
 
     async fn get_local_registration_id(&self) -> ProtoResult<u32> {
         let conn = self.lock("get_local_registration_id")?;
-        AccountDao::new(&conn)
+        let reg_id = AccountDao::new(&conn)
             .registration_id(self.account)
-            .map_err(|e| db_err("get_local_registration_id", e))
+            .map_err(|e| db_err("get_local_registration_id", e))?;
+        if reg_id == 0 {
+            return Err(SignalProtocolError::InvalidState(
+                "get_local_registration_id",
+                format!("missing registration_id for account {:?}", self.account),
+            ));
+        }
+        Ok(reg_id)
     }
 
     async fn save_identity(
@@ -565,18 +582,26 @@ impl IdentityKeyStore for SignalProtocolStore {
         {
             return Ok(IdentityChange::NewOrUnchanged);
         }
+        let replaced = existing.is_some();
+        // Trust on first use (`trust = 0`); if replacing an existing differing identity key,
+        // mark untrusted (`trust = 1`) so future sends require explicit user approval.
+        let trust = if replaced { 1 } else { 0 };
         conn.execute(
             "INSERT OR REPLACE INTO identity (account, address, identityKey, addedAt, trust)
-             VALUES (?1, ?2, ?3, ?4, 0)",
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 self.account.as_i32(),
                 address.name(),
                 serialized.as_ref(),
-                now_millis()
+                now_millis(),
+                trust
             ],
         )
         .map_err(|e| db_err("save_identity", e))?;
-        Ok(IdentityChange::from_changed(existing.is_some()))
+        if replaced {
+            let _ = archive_sessions_on_conn(&conn, self.account, address.name());
+        }
+        Ok(IdentityChange::from_changed(replaced))
     }
 
     async fn is_trusted_identity(
@@ -589,17 +614,17 @@ impl IdentityKeyStore for SignalProtocolStore {
             return Ok(true);
         }
         let conn = self.lock("is_trusted_identity")?;
-        let existing: Option<Vec<u8>> = conn
+        let existing: Option<(Vec<u8>, i32)> = conn
             .query_row(
-                "SELECT identityKey FROM identity WHERE account = ?1 AND address = ?2",
+                "SELECT identityKey, trust FROM identity WHERE account = ?1 AND address = ?2",
                 params![self.account.as_i32(), address.name()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|e| db_err("is_trusted_identity", e))?;
         match existing {
             None => Ok(true),
-            Some(prev) => Ok(prev.as_slice() == identity.serialize().as_ref()),
+            Some((prev, trust)) => Ok(trust == 0 && prev.as_slice() == identity.serialize().as_ref()),
         }
     }
 
@@ -868,8 +893,9 @@ impl SenderKeyStore for SignalProtocolStore {
         let conn = self.lock("store_sender_key")?;
         let bytes = Zeroizing::new(record.serialize()?);
         conn.execute(
-            "INSERT OR REPLACE INTO sender_key (address, deviceId, distributionId, record, createdAt)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO sender_key (address, deviceId, distributionId, record, createdAt)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(address, deviceId, distributionId) DO UPDATE SET record = excluded.record",
             params![
                 sender.name(),
                 u32::from(sender.device_id()) as i64,
@@ -912,3 +938,34 @@ impl SenderKeyStore for SignalProtocolStore {
 }
 
 impl libsignal_protocol::ProtocolStore for SignalProtocolStore {}
+
+fn archive_sessions_on_conn(
+    conn: &Connection,
+    account: AccountKind,
+    address_name: &str,
+) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT deviceId, record FROM session WHERE account = ?1 AND address = ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![account.as_i32(), address_name], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (dev_id, blob) in rows {
+        let blob = Zeroizing::new(blob);
+        if let Ok(mut rec) = SessionRecord::deserialize(&blob)
+            && rec.archive_current_state().is_ok()
+            && let Ok(updated) = rec.serialize()
+        {
+            let updated = Zeroizing::new(updated);
+            conn.execute(
+                "INSERT OR REPLACE INTO session (account, address, deviceId, record)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![account.as_i32(), address_name, dev_id, updated.as_slice()],
+            )?;
+        }
+    }
+    Ok(())
+}

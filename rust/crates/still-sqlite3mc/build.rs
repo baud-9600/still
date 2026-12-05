@@ -9,10 +9,15 @@ fn main() {
     build
         .file(&c_file)
         .include(src_dir)
+        // Use GNU C99 so sqlite3mc uses __atomic_load_n/__atomic_store_n rather than C11
+        // <stdatomic.h> (sqlite3mc 2.7.1 passes `volatile int *` for mcSecureMemoryFlag,
+        // which Clang 18 rejects under C11 _Atomic rules).
+        .flag_if_supported("-std=gnu99")
         // Enable SQLite3MultipleCiphers encryption codec (pure C, no OpenSSL dependency -> no BoringSSL symbol clash).
         .define("SQLITE_HAS_CODEC", "1")
-        // Scrub deleted records and freed pages on disk.
+        // Scrub deleted records and freed pages on disk, and zero freed heap allocations in SQLite.
         .define("SQLITE_SECURE_DELETE", "1")
+        .define("SQLITE3MC_SECURE_MEMORY", "1")
         // Keep temporary tables/indices strictly in RAM so plaintext never spills to temp files.
         .define("SQLITE_TEMP_STORE", "3")
         .define("SQLITE_THREADSAFE", "1")

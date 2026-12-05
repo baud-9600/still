@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use libsignal_core::{Aci, Pni};
@@ -61,6 +61,8 @@ pub struct Directory {
     store: StillStore,
     transport: Arc<SignalTransport>,
     last_storage_check_ms: AtomicI64,
+    refresh_in_flight: AtomicBool,
+    refresh_pending: AtomicBool,
     credentials: Mutex<Option<HashMap<u64, AuthCredentialWithPniResponse>>>,
 }
 
@@ -70,21 +72,45 @@ impl Directory {
             store,
             transport,
             last_storage_check_ms: AtomicI64::new(0),
+            refresh_in_flight: AtomicBool::new(false),
+            refresh_pending: AtomicBool::new(false),
             credentials: Mutex::new(None),
         }
     }
 
-    /// Runs a best-effort refresh pass: read-only Storage Service (if due), unfetched Groups v2,
-    /// and stale/missing Profiles. Logs categories/counts only — never contact PII.
+    /// Runs a single-flight best-effort refresh pass: read-only Storage Service (if due),
+    /// unfetched Groups v2, and stale/missing Profiles. Logs categories/counts only — never PII.
     pub async fn refresh(&self, auth_ws: &ChatConnection) {
-        if let Err(e) = self.refresh_storage_if_due(auth_ws).await {
-            log::warn!("storage sync failed: {}", error_category(&e));
+        if self
+            .refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.refresh_pending.store(true, Ordering::Release);
+            return;
         }
-        if let Err(e) = self.refresh_groups(auth_ws).await {
-            log::warn!("group refresh failed: {}", error_category(&e));
+        struct InFlightGuard<'a>(&'a AtomicBool);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
         }
-        if let Err(e) = self.refresh_profiles(auth_ws).await {
-            log::warn!("profile refresh failed: {}", error_category(&e));
+        let _guard = InFlightGuard(&self.refresh_in_flight);
+
+        loop {
+            self.refresh_pending.store(false, Ordering::Release);
+            if let Err(e) = self.refresh_storage_if_due(auth_ws).await {
+                log::warn!("storage sync failed: {}", error_category(&e));
+            }
+            if let Err(e) = self.refresh_groups(auth_ws).await {
+                log::warn!("group refresh failed: {}", error_category(&e));
+            }
+            if let Err(e) = self.refresh_profiles(auth_ws).await {
+                log::warn!("profile refresh failed: {}", error_category(&e));
+            }
+            if !self.refresh_pending.swap(false, Ordering::AcqRel) {
+                break;
+            }
         }
     }
 
@@ -165,19 +191,32 @@ impl Directory {
                 continue;
             };
 
-            let fetched = match fetch_profile_name(auth_ws, aci, pk_bytes).await {
-                Ok(name) => name,
+            let (fetched, should_stamp) = match fetch_profile_name(auth_ws, aci, pk_bytes).await {
+                Ok(name) => (name, true),
+                Err(
+                    ref e @ (SignalError::RateLimited(_)
+                    | SignalError::Transport(_)
+                    | SignalError::Connect(_)),
+                ) => {
+                    log::debug!("transient profile fetch error: {}", signal_error_category(e));
+                    // Do not stamp profileFetchedAt for transient network/429 failures.
+                    if matches!(e, SignalError::RateLimited(_)) {
+                        break;
+                    }
+                    (None, false)
+                }
                 Err(e) => {
                     log::debug!("profile fetch error: {}", signal_error_category(&e));
-                    None
+                    (None, true)
                 }
             };
-            // Always stamp profileFetchedAt so unreadable profiles are not re-polled every message.
-            let final_name = fetched.as_deref().or(recipient.profile_name.as_deref());
-            self.store.with_conn(|conn| {
-                ChatDao::new(conn).set_profile(recipient.id, final_name, now_millis())
-            })?;
-            updated += 1;
+            if should_stamp {
+                let final_name = fetched.as_deref().or(recipient.profile_name.as_deref());
+                self.store.with_conn(|conn| {
+                    ChatDao::new(conn).set_profile(recipient.id, final_name, now_millis())
+                })?;
+                updated += 1;
+            }
         }
         Ok(updated)
     }
@@ -815,7 +854,7 @@ fn signal_error_category(e: &SignalError) -> &'static str {
         SignalError::Connect(_) => "connect",
         SignalError::Crypto(_) => "crypto",
         SignalError::ProtoDecode(_) => "proto_decode",
-        SignalError::Protocol(_) => "protocol",
+        SignalError::Protocol(_) | SignalError::Undecryptable { .. } => "protocol",
         SignalError::Curve(_) => "curve",
         SignalError::AuthFailed => "auth_failed",
         SignalError::ClientDeprecated => "client_deprecated",

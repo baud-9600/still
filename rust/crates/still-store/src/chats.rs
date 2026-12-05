@@ -237,6 +237,26 @@ impl<'a> ChatDao<'a> {
             .optional()?)
     }
 
+    pub fn recipient_by_pni(&self, pni: &str) -> Result<Option<RecipientRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, aci, pni, e164, name, profileKey, profileName, profileFetchedAt, expireTimerVersion
+                 FROM recipient WHERE pni = ?1",
+                [pni],
+                row_to_recipient,
+            )
+            .optional()?)
+    }
+
+    pub fn set_attachment_count(&self, message_id: i64, count: i32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE message SET attachmentCount = ?1 WHERE id = ?2",
+            params![count, message_id],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_recipient(&self, row: &RecipientRow) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO recipient (aci, pni, e164, name, profileKey, profileName, profileFetchedAt, expireTimerVersion)
@@ -380,8 +400,8 @@ impl<'a> ChatDao<'a> {
     ) -> Result<()> {
         self.conn.execute(
             "UPDATE thread
-             SET lastMessageAt = ?1,
-                 snippet = ?2,
+             SET lastMessageAt = CASE WHEN ?1 >= lastMessageAt THEN ?1 ELSE lastMessageAt END,
+                 snippet = CASE WHEN ?1 >= lastMessageAt THEN ?2 ELSE snippet END,
                  unread = unread + ?3,
                  archived = CASE WHEN ?3 > 0 THEN 0 ELSE archived END
              WHERE id = ?4",

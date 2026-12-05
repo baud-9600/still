@@ -20,6 +20,27 @@ pub trait PlatformPower: Send + Sync {
     /// Sleeps for `millis` milliseconds in a Doze-aware way (blocking the calling worker thread
     /// on Android via `AlarmManager`, or sleeping normally on desktop).
     fn sleep_awake(&self, millis: u64);
+
+    /// Interrupts any in-progress [`sleep_awake`] call (e.g., on disconnect, reconnect, or shutdown).
+    fn cancel_sleep(&self) {}
+}
+
+/// RAII guard that holds a platform wake lock on creation and always releases it on drop.
+pub struct WakeLockGuard<'a> {
+    power: &'a dyn PlatformPower,
+}
+
+impl<'a> WakeLockGuard<'a> {
+    pub fn acquire(power: &'a dyn PlatformPower, millis: u64) -> Self {
+        power.hold_wakelock(millis);
+        Self { power }
+    }
+}
+
+impl Drop for WakeLockGuard<'_> {
+    fn drop(&mut self) {
+        self.power.release_wakelock();
+    }
 }
 
 /// Default [`PlatformPower`] for desktop Linux/macOS/Windows and tests.
@@ -98,7 +119,7 @@ pub trait EventSink: Send + Sync {
     fn on_new_message(&self, _msg: NewMessage) {}
     fn on_read_elsewhere(&self, _thread_id: i64) {}
     fn on_typing(&self, _thread_id: i64, _started: bool) {}
-    fn on_undecryptable(&self, _envelope_bytes: Vec<u8>) {}
+    fn on_undecryptable(&self, _info: still_signal::cipher::UndecryptableEnvelope) {}
     fn on_delivered(&self, _sender_aci: String, _sent_at: i64) {}
     fn on_call_signaling(&self, _call: IncomingCallSignaling) {}
     fn on_resend_request(&self, _sender_aci: String, _device_id: u32, _decryption_error_proto: Vec<u8>) {}

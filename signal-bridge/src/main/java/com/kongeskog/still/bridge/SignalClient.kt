@@ -3,6 +3,7 @@ package com.kongeskog.still.bridge
 import android.content.Context
 import android.util.Log
 import com.kongeskog.still.bridge.rust.FfiAttachmentKind
+import com.kongeskog.still.bridge.rust.FfiChatMessage
 import com.kongeskog.still.bridge.rust.FfiEventCallback
 import com.kongeskog.still.bridge.rust.FfiIncomingCall
 import com.kongeskog.still.bridge.rust.FfiLinkState
@@ -11,6 +12,7 @@ import com.kongeskog.still.bridge.rust.FfiSettings
 import com.kongeskog.still.bridge.rust.FfiThreadSummary
 import com.kongeskog.still.bridge.rust.StillCore
 import com.kongeskog.still.bridge.rust.librariesUpdated as rustLibrariesUpdated
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,15 +21,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
+import java.util.UUID
 
 sealed interface LinkState {
     data object Connecting : LinkState
@@ -100,9 +106,14 @@ data class AccountInfo(val number: String?, val deviceId: Int)
  * encrypted local attachment storage, and `ZeroAlloc` heap scrubbing.
  */
 class SignalClient private constructor(private val context: Context) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val errorHandler = CoroutineExceptionHandler { _, t ->
+        Log.w("StillClient", "Async operation failed: ${t.javaClass.simpleName}")
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + errorHandler)
     private val power = Power(context)
     private val dbVersion = MutableStateFlow(0L)
+    private val settingsMutex = Mutex()
+    private val linkMutex = Mutex()
 
     private val _account = MutableStateFlow<AccountInfo?>(null)
     /** Null until [load] has run, and while no account is linked. */
@@ -133,6 +144,7 @@ class SignalClient private constructor(private val context: Context) {
     val linkState: StateFlow<LinkState?> = _linkState
 
     @Volatile private var calls: Calls? = null
+    private var callsIdentity: Pair<String, Int>? = null
     @Volatile private var coreInstance: StillCore? = null
 
     /**
@@ -181,13 +193,16 @@ class SignalClient private constructor(private val context: Context) {
             synchronized(typingJobs) {
                 typingJobs.remove(threadId)?.cancel()
                 if (started) {
-                    _typing.value = _typing.value + threadId
+                    _typing.update { it + threadId }
                     typingJobs[threadId] = scope.launch {
                         delay(15_000)
-                        _typing.value = _typing.value - threadId
+                        _typing.update { it - threadId }
+                        synchronized(typingJobs) {
+                            if (typingJobs[threadId] === coroutineContext[Job]) typingJobs.remove(threadId)
+                        }
                     }
                 } else {
-                    _typing.value = _typing.value - threadId
+                    _typing.update { it - threadId }
                 }
             }
         }
@@ -210,9 +225,14 @@ class SignalClient private constructor(private val context: Context) {
             }
             if (mapped == LinkState.Linked) {
                 scope.launch {
-                    load()
-                    _account.value?.let { Log.i("StillLink", "Linked as device ${it.deviceId}") }
-                    _linkState.value = mapped
+                    try {
+                        load()
+                        _account.value?.let { Log.i("StillLink", "Linked as device ${it.deviceId}") }
+                        _linkState.value = mapped
+                    } catch (e: Exception) {
+                        Log.w("StillLink", "Post-link load failed: ${e.javaClass.simpleName}")
+                        _linkState.value = LinkState.Failed("Linked, but could not open account")
+                    }
                 }
             } else {
                 _linkState.value = mapped
@@ -257,11 +277,16 @@ class SignalClient private constructor(private val context: Context) {
         _account.value = info?.let { AccountInfo(it.number, it.deviceId) }
         _settings.value = c.settings().toKotlin()
         if (info != null) {
+            val idKey = info.aci to info.deviceId
+            var oldCalls: Calls? = null
             synchronized(this@SignalClient) {
-                if (calls == null) {
-                    calls = Calls(context, c, power, info.aci, info.deviceId) { _call.value = it }
+                if (calls == null || callsIdentity != idKey) {
+                    oldCalls = calls
+                    calls = Calls(context, c, info.aci, info.deviceId) { _call.value = it }
+                    callsIdentity = idKey
                 }
             }
+            oldCalls?.close()
             c.startReceiving()
             dbVersion.update { it + 1 }
             true
@@ -270,13 +295,47 @@ class SignalClient private constructor(private val context: Context) {
         }
     }
 
+    /** Nudges the Rust core to drop stale sockets and reconnect immediately after a network change. */
+    fun notifyNetworkChanged() {
+        val c = coreInstance ?: return
+        scope.launch(Dispatchers.IO) { runCatching { c.notifyNetworkChanged() } }
+    }
+
+    /** Stops the active Rust core, calling engine, and live UI state before re-initializing. */
+    fun shutdown() {
+        var oldCalls: Calls?
+        var oldCore: StillCore?
+        synchronized(this) {
+            oldCalls = calls
+            calls = null
+            callsIdentity = null
+            oldCore = coreInstance
+            coreInstance = null
+        }
+        synchronized(typingJobs) {
+            typingJobs.values.forEach { it.cancel() }
+            typingJobs.clear()
+        }
+        _typing.value = emptySet()
+        _history.value = null
+        _connection.value = "Not connected"
+        _call.value = CallState()
+        _linkState.value = null
+        _account.value = null
+        runCatching { oldCalls?.close() }
+        runCatching { oldCore?.shutdown() }
+        runCatching { oldCore?.close() }
+    }
+
     /** Saves the settings. */
     fun update(change: (Settings) -> Settings) {
         scope.launch(Dispatchers.IO) {
-            val c = core()
-            val next = change(c.settings().toKotlin())
-            c.updateSettings(next.toFfi())
-            _settings.value = next
+            settingsMutex.withLock {
+                val c = core()
+                val next = change(c.settings().toKotlin())
+                c.updateSettings(next.toFfi())
+                _settings.value = next
+            }
         }
     }
 
@@ -298,7 +357,7 @@ class SignalClient private constructor(private val context: Context) {
         get() = ChronoUnit.DAYS.between(LocalDate.parse(librariesUpdated), LocalDate.now()) >= UPDATE_DUE_AFTER_DAYS
 
     /** The date this build's Signal libraries were brought up to date. */
-    val librariesUpdated: String get() = rustLibrariesUpdated()
+    val librariesUpdated: String by lazy { rustLibrariesUpdated() }
 
     // --- Voice Calls ---
 
@@ -315,11 +374,17 @@ class SignalClient private constructor(private val context: Context) {
 
     /** Conversations, newest first. */
     fun threads(archived: Boolean = false): Flow<List<ThreadSummary>> =
-        dbVersion.map { core().threads(archived).map { it.toKotlin() } }.distinctUntilChanged().flowOn(Dispatchers.IO)
+        dbVersion.map { core().threads(archived).map { it.toKotlin() } }
+            .distinctUntilChanged()
+            .catch { Log.w("StillClient", "Threads query failed: ${it.javaClass.simpleName}") }
+            .flowOn(Dispatchers.IO)
 
     /** How many conversations are archived. */
     fun archivedCount(): Flow<Int> =
-        dbVersion.map { core().archivedCount() }.distinctUntilChanged().flowOn(Dispatchers.IO)
+        dbVersion.map { core().archivedCount() }
+            .distinctUntilChanged()
+            .catch { Log.w("StillClient", "Archived count failed: ${it.javaClass.simpleName}") }
+            .flowOn(Dispatchers.IO)
 
     fun setArchived(threadId: Long, archived: Boolean) {
         scope.launch(Dispatchers.IO) { core().setArchived(threadId, archived) }
@@ -332,11 +397,17 @@ class SignalClient private constructor(private val context: Context) {
 
     /** One conversation, including an empty one that is not in the list yet. */
     fun thread(id: Long): Flow<ThreadSummary?> =
-        dbVersion.map { core().thread(id)?.toKotlin() }.distinctUntilChanged().flowOn(Dispatchers.IO)
+        dbVersion.map { core().thread(id)?.toKotlin() }
+            .distinctUntilChanged()
+            .catch { Log.w("StillClient", "Thread query failed: ${it.javaClass.simpleName}") }
+            .flowOn(Dispatchers.IO)
 
     /** Everyone Still has a name for, by name. */
     fun contacts(): Flow<List<Contact>> =
-        dbVersion.map { core().contacts().map { Contact(it.id, it.name, it.number) } }.distinctUntilChanged().flowOn(Dispatchers.IO)
+        dbVersion.map { core().contacts().map { Contact(it.id, it.name, it.number) } }
+            .distinctUntilChanged()
+            .catch { Log.w("StillClient", "Contacts query failed: ${it.javaClass.simpleName}") }
+            .flowOn(Dispatchers.IO)
 
     /** The conversation with a contact, created empty if there is none. */
     suspend fun threadWith(contactId: Long): Long = withContext(Dispatchers.IO) {
@@ -355,36 +426,17 @@ class SignalClient private constructor(private val context: Context) {
 
     /** The newest [limit] messages of a conversation, oldest first. */
     fun messages(threadId: Long, limit: Int = 60): Flow<List<ChatMessage>> =
-        dbVersion.map {
-            core().messages(threadId, limit).map { m ->
-                ChatMessage(
-                    id = m.id,
-                    outgoing = m.outgoing,
-                    sender = m.sender,
-                    body = m.body,
-                    sentAt = m.sentAt,
-                    status = MessageStatus.entries[m.status.coerceIn(0, MessageStatus.entries.lastIndex)],
-                    edited = m.edited,
-                    quote = m.quote,
-                    reactions = m.reactions,
-                    attachments = m.attachments.map { a ->
-                        ChatAttachment(
-                            id = a.id,
-                            kind = when (a.kind) {
-                                FfiAttachmentKind.PHOTO -> AttachmentKind.Photo
-                                FfiAttachmentKind.VOICE -> AttachmentKind.Voice
-                                FfiAttachmentKind.FILE -> AttachmentKind.File
-                            },
-                            path = a.path,
-                            name = a.name,
-                            size = a.size,
-                            contentType = a.contentType,
-                        )
-                    },
-                    isEvent = m.isEvent,
-                )
-            }
-        }.distinctUntilChanged().flowOn(Dispatchers.IO)
+        dbVersion.map { core().messages(threadId, limit).map { it.toKotlin() } }
+            .distinctUntilChanged()
+            .catch { Log.w("StillClient", "Messages query failed: ${it.javaClass.simpleName}") }
+            .flowOn(Dispatchers.IO)
+
+    /** One message by id, regardless of scroll window depth. */
+    fun message(id: Long): Flow<ChatMessage?> =
+        dbVersion.map { core().message(id)?.toKotlin() }
+            .distinctUntilChanged()
+            .catch { Log.w("StillClient", "Message query failed: ${it.javaClass.simpleName}") }
+            .flowOn(Dispatchers.IO)
 
     // --- Attachments ---
 
@@ -397,17 +449,21 @@ class SignalClient private constructor(private val context: Context) {
     }
 
     /**
-     * Decrypts an encrypted attachment into an ephemeral file under `cacheDir/open/` so an
-     * external viewer app can read it via `FileProvider`. Cleared on app pause/startup.
+     * Streams an encrypted attachment to an ephemeral file under `cacheDir/open/` so an
+     * external viewer app can read it via `FileProvider`. Cleared on app resume/startup.
      */
-    fun materializeAttachmentTemp(path: String, fileName: String): File? = try {
-        val bytes = core().readAttachmentBytes(path)
+    fun materializeAttachmentTemp(path: String, fileName: String): File? {
         val dir = File(context.cacheDir, "open").apply { mkdirs() }
         val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file.bin" }
-        File(dir, "${System.currentTimeMillis()}-$safeName").apply { writeBytes(bytes) }
-    } catch (e: Exception) {
-        Log.w("StillMedia", "Could not open attachment: ${e.javaClass.simpleName}")
-        null
+        val dest = File(dir, "${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(8)}-$safeName")
+        return try {
+            core().decryptAttachmentToFile(path, dest.absolutePath)
+            dest
+        } catch (e: Exception) {
+            dest.delete()
+            Log.w("StillMedia", "Could not open attachment: ${e.javaClass.simpleName}")
+            null
+        }
     }
 
     /** Downloads an attachment that did not come down on its own. */
@@ -421,6 +477,18 @@ class SignalClient private constructor(private val context: Context) {
      */
     suspend fun sendFile(threadId: Long, path: String, contentType: String, name: String?, voiceNote: Boolean) = withContext(Dispatchers.IO) {
         core().sendFile(threadId, path, contentType, name, voiceNote)
+    }
+
+    /** Vaults and sends a staged file on the app-lifetime scope so navigating away does not cancel it. */
+    fun enqueueFile(threadId: Long, path: String, contentType: String, name: String?, voiceNote: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                core().sendFile(threadId, path, contentType, name, voiceNote)
+            } catch (t: Throwable) {
+                runCatching { File(path).delete() }
+                throw t
+            }
+        }
     }
 
     // --- Messaging & Conversation Actions ---
@@ -500,22 +568,73 @@ class SignalClient private constructor(private val context: Context) {
         core().sendText(threadId, text, replyTo)
     }
 
+    /** Queues a text message on the app-lifetime scope so navigating away does not abort delivery. */
+    fun enqueueText(threadId: Long, text: String, replyTo: Long? = null) {
+        scope.launch(Dispatchers.IO) { core().sendText(threadId, text, replyTo) }
+    }
+
     fun retry(messageId: Long, threadId: Long) {
         scope.launch(Dispatchers.IO) { core().retryMessage(messageId, threadId) }
     }
 
     // --- Secondary Device Linking ---
 
-    fun startLinking(deviceName: String = if (context.packageName != "com.kongeskog.still") "Still (Rust)" else "Still") {
-        scope.launch(Dispatchers.IO) { core().startLinking(deviceName) }
+    private fun defaultDeviceName() =
+        if (context.packageName != "com.kongeskog.still") "Still (Rust)" else "Still"
+
+    fun startLinking(deviceName: String = defaultDeviceName()) {
+        scope.launch(Dispatchers.IO) {
+            linkMutex.withLock { core().startLinking(deviceName) }
+        }
+    }
+
+    /** Cancels any previous linking attempt, clears stale link state, and starts a fresh QR flow. */
+    fun restartLinking(deviceName: String = defaultDeviceName()) {
+        _linkState.value = LinkState.Connecting
+        scope.launch(Dispatchers.IO) {
+            linkMutex.withLock {
+                core().cancelLinking()
+                _linkState.value = LinkState.Connecting
+                core().startLinking(deviceName)
+            }
+        }
     }
 
     fun cancelLinking() {
         scope.launch(Dispatchers.IO) {
-            core().cancelLinking()
-            _linkState.value = null
+            linkMutex.withLock {
+                core().cancelLinking()
+                _linkState.value = null
+            }
         }
     }
+
+    private fun FfiChatMessage.toKotlin() = ChatMessage(
+        id = id,
+        outgoing = outgoing,
+        sender = sender,
+        body = body,
+        sentAt = sentAt,
+        status = MessageStatus.entries[status.coerceIn(0, MessageStatus.entries.lastIndex)],
+        edited = edited,
+        quote = quote,
+        reactions = reactions,
+        attachments = attachments.map { a ->
+            ChatAttachment(
+                id = a.id,
+                kind = when (a.kind) {
+                    FfiAttachmentKind.PHOTO -> AttachmentKind.Photo
+                    FfiAttachmentKind.VOICE -> AttachmentKind.Voice
+                    FfiAttachmentKind.FILE -> AttachmentKind.File
+                },
+                path = a.path,
+                name = a.name,
+                size = a.size,
+                contentType = a.contentType,
+            )
+        },
+        isEvent = isEvent,
+    )
 
     private fun FfiThreadSummary.toKotlin() = ThreadSummary(
         id = id, title = title, snippet = snippet, time = time, unread = unread,

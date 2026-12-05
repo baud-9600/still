@@ -59,6 +59,18 @@ impl EnvelopeProcessor {
         sender_aci: &str,
         sender_e164: Option<&str>,
     ) -> Result<Option<NewMessage>> {
+        self.process_with_timestamp(content, sender_aci, sender_e164, None)
+    }
+
+    /// Files one decrypted [`Content`] into the encrypted DB inside a single atomic transaction,
+    /// using `server_timestamp` for events (such as call offers) that carry no message timestamp.
+    pub fn process_with_timestamp(
+        &self,
+        content: &Content,
+        sender_aci: &str,
+        sender_e164: Option<&str>,
+        server_timestamp: Option<i64>,
+    ) -> Result<Option<NewMessage>> {
         let now = now_millis();
         let mut read_elsewhere_threads = Vec::new();
 
@@ -72,11 +84,20 @@ impl EnvelopeProcessor {
                 }
                 Some(content::Content::EditMessage(em)) if sender_aci != self.self_aci => {
                     let rid = self.upsert_recipient(&dao, sender_aci, sender_e164)?;
-                    self.apply_edit(&dao, em, Some(rid), now)?;
+                    if !dao.thread_by_recipient(rid)?.is_some_and(|t| t.blocked) {
+                        self.apply_edit(&dao, em, Some(rid), now)?;
+                    }
                 }
                 Some(content::Content::CallMessage(cm)) if sender_aci != self.self_aci => {
                     if let Some(offer) = cm.offer.as_ref() {
-                        created = self.record_call_offer(&dao, offer, sender_aci, sender_e164, now)?;
+                        created = self.record_call_offer(
+                            &dao,
+                            offer,
+                            sender_aci,
+                            sender_e164,
+                            server_timestamp,
+                            now,
+                        )?;
                     }
                 }
                 Some(content::Content::SyncMessage(sync)) => {
@@ -273,7 +294,9 @@ impl EnvelopeProcessor {
         if dao.thread(thread)?.is_some_and(|t| t.blocked) {
             return Ok(None);
         }
-        apply_timer(dao, thread, message)?;
+        let body = self.render_text(dao, message)?;
+        let displayable = is_displayable(message, body.as_deref());
+        apply_timer(dao, thread, message, displayable)?;
         let Some(sent_at) = message.timestamp.map(|t| t as i64) else {
             return Ok(None);
         };
@@ -281,8 +304,7 @@ impl EnvelopeProcessor {
         if let Some(ev) = event_text(message) {
             insert_event(dao, thread, Some(sender), sent_at, now, &ev, false)?;
         }
-        let body = self.render_text(dao, message)?;
-        if !is_displayable(message, body.as_deref()) {
+        if !displayable {
             return Ok(None);
         }
         let Some(id) = self.insert_data_message(
@@ -331,7 +353,9 @@ impl EnvelopeProcessor {
             return Ok(None);
         };
 
-        apply_timer(dao, thread, message)?;
+        let body = self.render_text(dao, message)?;
+        let displayable = is_displayable(message, body.as_deref());
+        apply_timer(dao, thread, message, displayable)?;
         let Some(sent_at) = sent.timestamp.or(message.timestamp).map(|t| t as i64) else {
             return Ok(None);
         };
@@ -339,8 +363,7 @@ impl EnvelopeProcessor {
         if let Some(ev) = event_text(message) {
             insert_event(dao, thread, None, sent_at, now, &ev, false)?;
         }
-        let body = self.render_text(dao, message)?;
-        if is_displayable(message, body.as_deref()) {
+        if displayable {
             let _ = self.insert_data_message(
                 dao,
                 thread,
@@ -473,6 +496,7 @@ impl EnvelopeProcessor {
         offer: &call_message::Offer,
         sender_aci: &str,
         sender_e164: Option<&str>,
+        server_timestamp: Option<i64>,
         now: i64,
     ) -> still_store::Result<Option<NewMessage>> {
         let rid = self.upsert_recipient(dao, sender_aci, sender_e164)?;
@@ -485,7 +509,8 @@ impl EnvelopeProcessor {
         } else {
             "Voice call"
         };
-        let sent_at = offer.id.map(|id| id as i64).unwrap_or(now);
+        // CallMessage.Offer.id is a random 64-bit call identifier, NEVER a timestamp.
+        let sent_at = server_timestamp.filter(|&ts| ts > 0).unwrap_or(now);
         let Some(id) = insert_event(dao, thread, Some(rid), sent_at, now, text, true)? else {
             return Ok(None);
         };
@@ -619,6 +644,16 @@ impl EnvelopeProcessor {
             None => (None, None, None),
         };
 
+        let pointers = if message.is_view_once != Some(true) {
+            let mut list = message.attachments.clone();
+            if let Some(st) = message.sticker.as_ref().and_then(|s| s.data.clone()) {
+                list.push(st);
+            }
+            list
+        } else {
+            Vec::new()
+        };
+
         let id = dao.insert_message(&MessageRow {
             id: 0,
             thread_id: thread,
@@ -626,7 +661,7 @@ impl EnvelopeProcessor {
             sent_at,
             received_at: now,
             body: body.map(ToOwned::to_owned),
-            attachment_count: message.attachments.len() as i32,
+            attachment_count: pointers.len() as i32,
             status: MESSAGE_STATUS_SENT,
             expires_in,
             expire_started_at: expire_started,
@@ -639,26 +674,20 @@ impl EnvelopeProcessor {
             revision_at: None,
         })?;
 
-        if message.is_view_once != Some(true) {
-            let mut pointers = message.attachments.clone();
-            if let Some(st) = message.sticker.as_ref().and_then(|s| s.data.clone()) {
-                pointers.push(st);
-            }
-            for ptr in pointers {
-                let voice_note = (ptr.flags.unwrap_or(0) & VOICE_FLAG) != 0;
-                dao.insert_attachment(&AttachmentRow {
-                    id: 0,
-                    message_id: id,
-                    pointer: Some(ptr.encode_to_vec()),
-                    content_type: ptr
-                        .content_type
-                        .unwrap_or_else(|| "application/octet-stream".into()),
-                    file_name: ptr.file_name,
-                    size: i64::from(ptr.size.unwrap_or(0)),
-                    voice_note,
-                    local_path: None,
-                })?;
-            }
+        for ptr in pointers {
+            let voice_note = (ptr.flags.unwrap_or(0) & VOICE_FLAG) != 0;
+            dao.insert_attachment(&AttachmentRow {
+                id: 0,
+                message_id: id,
+                pointer: Some(ptr.encode_to_vec()),
+                content_type: ptr
+                    .content_type
+                    .unwrap_or_else(|| "application/octet-stream".into()),
+                file_name: ptr.file_name,
+                size: i64::from(ptr.size.unwrap_or(0)),
+                voice_note,
+                local_path: None,
+            })?;
         }
 
         let snip = make_snippet(body, message_kind_label(message));
@@ -669,10 +698,27 @@ impl EnvelopeProcessor {
     fn upsert_recipient(
         &self,
         dao: &ChatDao<'_>,
-        aci: &str,
+        service_id: &str,
         e164: Option<&str>,
     ) -> still_store::Result<i64> {
-        if let Some(existing) = dao.recipient_by_aci(aci)? {
+        // Never store a PNI ("PNI:...") into `recipient.aci`.
+        if service_id.starts_with("PNI:") {
+            if let Some(existing) = dao.recipient_by_pni(service_id)? {
+                return Ok(existing.id);
+            }
+            return dao.insert_recipient(&RecipientRow {
+                id: 0,
+                aci: None,
+                pni: Some(service_id.to_string()),
+                e164: e164.map(ToOwned::to_owned),
+                name: None,
+                profile_key: None,
+                profile_name: None,
+                profile_fetched_at: 0,
+                expire_timer_version: 1,
+            });
+        }
+        if let Some(existing) = dao.recipient_by_aci(service_id)? {
             if let Some(num) = e164
                 && existing.e164.as_deref() != Some(num)
             {
@@ -682,7 +728,7 @@ impl EnvelopeProcessor {
         }
         dao.insert_recipient(&RecipientRow {
             id: 0,
-            aci: Some(aci.to_string()),
+            aci: Some(service_id.to_string()),
             pni: None,
             e164: e164.map(ToOwned::to_owned),
             name: None,
@@ -751,13 +797,32 @@ fn group_thread(dao: &ChatDao<'_>, group: &GroupContextV2) -> still_store::Resul
     Ok(Some(id))
 }
 
-fn apply_timer(dao: &ChatDao<'_>, thread: i64, message: &DataMessage) -> still_store::Result<()> {
-    if message.group_v2.is_some() {
+fn apply_timer(
+    dao: &ChatDao<'_>,
+    thread: i64,
+    message: &DataMessage,
+    displayable: bool,
+) -> still_store::Result<()> {
+    if message.group_v2.is_some() || message.reaction.is_some() || message.delete.is_some() {
+        return Ok(());
+    }
+    let is_timer_update = (message.flags.unwrap_or(0) & FLAG_TIMER_UPDATE) != 0;
+    if !is_timer_update && !displayable {
         return Ok(());
     }
     if let Some(t) = dao.thread(thread)? {
-        if let (Some(ver), Some(rid)) = (message.expire_timer_version, t.recipient_id) {
-            dao.raise_timer_version(rid, ver as i32)?;
+        if let Some(rid) = t.recipient_id
+            && let Some(recipient) = dao.recipient(rid)?
+        {
+            if let Some(ver) = message.expire_timer_version {
+                let ver_i32 = ver as i32;
+                if ver_i32 < recipient.expire_timer_version {
+                    return Ok(());
+                }
+                dao.raise_timer_version(rid, ver_i32)?;
+            } else if !is_timer_update && message.expire_timer.is_none() {
+                return Ok(());
+            }
         }
         let seconds = message.expire_timer.unwrap_or(0) as i32;
         if t.expire_timer != seconds {
@@ -887,4 +952,142 @@ fn make_snippet(body: Option<&str>, kind: Option<&str>) -> String {
 
 fn make_snippet_count(body: Option<&str>, attachments: i32) -> String {
     make_snippet(body, (attachments > 0).then_some("Attachment"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::RngCore;
+    use still_signal::proto::signalservice::data_message;
+    use still_store::DB_KEY_LEN;
+
+    struct TestSink;
+    impl EventSink for TestSink {}
+
+    fn temp_store(label: &str) -> (StillStore, std::path::PathBuf) {
+        let mut suffix = [0u8; 8];
+        rand::rng().fill_bytes(&mut suffix);
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("still_proc_{label}_{hex}.db"));
+        let mut key = [0u8; DB_KEY_LEN];
+        rand::rng().fill_bytes(&mut key);
+        (StillStore::open(&path, &key).unwrap(), path)
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        for ext in ["", "-wal", "-shm", "-journal"] {
+            let mut s = path.as_os_str().to_os_string();
+            s.push(ext);
+            let _ = std::fs::remove_file(s);
+        }
+    }
+
+    #[test]
+    fn record_call_offer_uses_server_timestamp_not_random_call_id() {
+        let (store, path) = temp_store("call_ts");
+        let proc = EnvelopeProcessor::new(
+            store.clone(),
+            "11111111-1111-1111-1111-111111111111".into(),
+            Arc::new(TestSink),
+        );
+        let offer = call_message::Offer {
+            id: Some(9_000_000_000_000_000_000u64),
+            r#type: Some(call_message::offer::Type::OfferAudioCall as i32),
+            ..Default::default()
+        };
+        let server_ts = 1_750_000_000_000i64;
+        let msg = store
+            .transaction(|conn| {
+                let dao = ChatDao::new(conn);
+                let ev = proc
+                    .record_call_offer(
+                        &dao,
+                        &offer,
+                        "22222222-2222-2222-2222-222222222222",
+                        None,
+                        Some(server_ts),
+                        server_ts + 500,
+                    )?
+                    .unwrap();
+                dao.message(ev.message_id)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.sent_at, server_ts);
+        drop(proc);
+        drop(store);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn apply_timer_ignores_deletes_and_stale_versions() {
+        let (store, path) = temp_store("timer");
+        store
+            .transaction(|conn| {
+                let dao = ChatDao::new(conn);
+                let rid = dao.insert_recipient(&RecipientRow {
+                    id: 0,
+                    aci: Some("22222222-2222-2222-2222-222222222222".into()),
+                    pni: None,
+                    e164: None,
+                    name: None,
+                    profile_name: Some("Alice".into()),
+                    profile_key: None,
+                    profile_fetched_at: 0,
+                    expire_timer_version: 3,
+                })?;
+                let tid = dao.insert_thread(&ThreadRow {
+                    id: 0,
+                    recipient_id: Some(rid),
+                    group_id: None,
+                    group_master_key: None,
+                    title: None,
+                    last_message_at: 0,
+                    snippet: None,
+                    unread: 0,
+                    expire_timer: 3600,
+                    group_revision: -1,
+                    can_edit: false,
+                    muted: false,
+                    pinned: false,
+                    blocked: false,
+                    archived: false,
+                })?;
+
+                // Delete-for-everyone without expire_timer must not zero the thread timer.
+                let delete_msg = DataMessage {
+                    delete: Some(data_message::Delete {
+                        target_sent_timestamp: Some(12345),
+                    }),
+                    ..Default::default()
+                };
+                apply_timer(&dao, tid, &delete_msg, false)?;
+                assert_eq!(dao.thread(tid)?.unwrap().expire_timer, 3600);
+
+                // Older expire_timer_version must be ignored.
+                let stale = DataMessage {
+                    flags: Some(FLAG_TIMER_UPDATE),
+                    expire_timer: Some(0),
+                    expire_timer_version: Some(2),
+                    ..Default::default()
+                };
+                apply_timer(&dao, tid, &stale, false)?;
+                assert_eq!(dao.thread(tid)?.unwrap().expire_timer, 3600);
+
+                // Newer expire_timer_version applies cleanly and bumps stored version.
+                let fresh = DataMessage {
+                    flags: Some(FLAG_TIMER_UPDATE),
+                    expire_timer: Some(86_400),
+                    expire_timer_version: Some(4),
+                    ..Default::default()
+                };
+                apply_timer(&dao, tid, &fresh, false)?;
+                assert_eq!(dao.thread(tid)?.unwrap().expire_timer, 86_400);
+                assert_eq!(dao.recipient(rid)?.unwrap().expire_timer_version, 4);
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        cleanup(&path);
+    }
 }

@@ -9,8 +9,8 @@ use zkgroup::ServerPublicParams;
 
 use crate::{Result, SignalError};
 
-pub const USER_AGENT: &str = "Signal-Android/8.35.1 Still/0.1.3";
-pub const LIBRARIES_UPDATED: &str = "2026-11-21";
+pub const USER_AGENT: &str = "Signal-Android/8.35.1 Still/0.2.1";
+pub const LIBRARIES_UPDATED: &str = "2026-10-27";
 
 pub const CHAT_HTTP_HOST: &str = "chat.signal.org";
 pub const STORAGE_HTTP_HOST: &str = "storage.signal.org";

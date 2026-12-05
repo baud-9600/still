@@ -29,11 +29,13 @@ use still_signal::transport::SignalTransport;
 use still_store::account::AccountDao;
 use still_store::chats::{ChatDao, EnvelopeDao};
 use still_store::{AccountKind, StillStore};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Notify, RwLock, watch};
 use zeroize::Zeroizing;
 
 use crate::Result;
-use crate::platform::{ConnectionState, EventSink, IncomingCallSignaling, PlatformPower};
+use crate::platform::{
+    ConnectionState, EventSink, IncomingCallSignaling, PlatformPower, WakeLockGuard,
+};
 use crate::processor::EnvelopeProcessor;
 
 const KEEP_ALIVE_ACTIVE_MS: u64 = 30_000;
@@ -55,6 +57,7 @@ pub struct ReceiveLoop {
     password: Zeroizing<String>,
     trust_roots: Vec<PublicKey>,
     active_ws: Arc<RwLock<Option<Arc<ChatConnection>>>>,
+    network_notify: Arc<Notify>,
 }
 
 impl ReceiveLoop {
@@ -99,7 +102,13 @@ impl ReceiveLoop {
             password,
             trust_roots,
             active_ws: Arc::new(RwLock::new(None)),
+            network_notify: Arc::new(Notify::new()),
         })
+    }
+
+    /// Cancels any reconnect backoff sleep and resets backoff after an OS network transition.
+    pub fn notify_network_changed(&self) {
+        self.network_notify.notify_one();
     }
 
     /// Overrides the Sealed Sender trust roots (used by offline unit tests with ephemeral test keys).
@@ -144,6 +153,17 @@ impl ReceiveLoop {
                         .on_connection_state(ConnectionState::ClientDeprecated);
                     return;
                 }
+                Err(SignalError::RateLimited(wait)) => {
+                    self.events
+                        .on_connection_state(ConnectionState::Disconnected);
+                    let wait = wait.clamp(Duration::from_secs(5), Duration::from_secs(3600));
+                    log::warn!("Chat connect rate-limited; retrying in {}s", wait.as_secs());
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = stop_rx.changed() => break,
+                    }
+                    continue;
+                }
                 Err(e) => {
                     self.events
                         .on_connection_state(ConnectionState::Disconnected);
@@ -152,13 +172,16 @@ impl ReceiveLoop {
                     log::warn!("Chat connect failed ({e}); retrying in {wait_ms} ms");
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                        _ = self.network_notify.notified() => {
+                            backoff = 0;
+                        }
                         _ = stop_rx.changed() => break,
                     }
                     continue;
                 }
             };
 
-            backoff = 0;
+            let connected_at = std::time::Instant::now();
             let conn = Arc::new(conn);
             *self.active_ws.write().await = Some(Arc::clone(&conn));
             self.events.on_connection_state(ConnectionState::Connected);
@@ -171,6 +194,7 @@ impl ReceiveLoop {
             ));
 
             let mut fatal_auth = false;
+            let mut connected_elsewhere = false;
 
             loop {
                 tokio::select! {
@@ -191,7 +215,7 @@ impl ReceiveLoop {
                                 ..
                             } => {
                                 // Stay awake while the envelope is persisted, acked, decrypted, and announced.
-                                self.power.hold_wakelock(INCOMING_WAKELOCK_MS);
+                                let _wl = WakeLockGuard::acquire(self.power.as_ref(), INCOMING_WAKELOCK_MS);
                                 let delivered_ms = server_delivery_timestamp.epoch_millis() as i64;
                                 match self.enqueue_envelope(&envelope, delivered_ms) {
                                     Ok(_) => {
@@ -206,9 +230,9 @@ impl ReceiveLoop {
                                         log::error!("Failed to persist incoming envelope before ack: {e}");
                                     }
                                 }
-                                self.power.release_wakelock();
                             }
                             ServerEvent::QueueEmpty => {
+                                backoff = 0;
                                 if !caught_up {
                                     caught_up = true;
                                     self.events.on_caught_up();
@@ -221,6 +245,11 @@ impl ReceiveLoop {
                                     DisconnectCause::Error(SendError::ConnectionInvalidated)
                                 ) {
                                     fatal_auth = true;
+                                } else if matches!(
+                                    cause,
+                                    DisconnectCause::Error(SendError::ConnectedElsewhere)
+                                ) {
+                                    connected_elsewhere = true;
                                 }
                                 break;
                             }
@@ -231,6 +260,7 @@ impl ReceiveLoop {
             }
 
             let _ = ka_stop_tx.send(true);
+            self.power.cancel_sleep();
             ka_handle.abort();
             *self.active_ws.write().await = None;
             conn.disconnect().await;
@@ -244,10 +274,20 @@ impl ReceiveLoop {
             }
             self.events
                 .on_connection_state(ConnectionState::Disconnected);
-            let wait_ms = 100u64 << backoff.min(9);
+            if connected_at.elapsed() >= Duration::from_secs(10) && !connected_elsewhere {
+                backoff = 0;
+            }
+            let wait_ms = if connected_elsewhere {
+                30_000u64
+            } else {
+                100u64 << backoff.min(9)
+            };
             backoff = backoff.saturating_add(1);
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                _ = self.network_notify.notified() => {
+                    backoff = 0;
+                }
                 _ = stop_rx.changed() => break,
             }
         }
@@ -323,23 +363,31 @@ impl ReceiveLoop {
             )
         };
 
-        let decrypted = match futures::executor::block_on(decrypt_envelope(
-            &envelope,
-            server_delivered_timestamp,
-            local_service_id,
-            self.e164.as_deref(),
-            self.device_id,
-            &self.trust_roots,
-            &mut proto_store,
-        )) {
-            Ok(Some(dec)) => dec,
-            Ok(None) => return Ok(()),
-            Err(SignalError::Protocol(ref pe)) if is_resendable_protocol_error(pe) => {
-                log::warn!("Undecryptable envelope (resendable protocol error); requesting resend");
-                self.events.on_undecryptable(raw_envelope.to_vec());
-                return Ok(());
+        let decrypted = {
+            let _session_guard = self.store.session_lock()?;
+            match futures::executor::block_on(decrypt_envelope(
+                &envelope,
+                server_delivered_timestamp,
+                local_service_id,
+                self.e164.as_deref(),
+                self.device_id,
+                &self.trust_roots,
+                &mut proto_store,
+            )) {
+                Ok(Some(dec)) => dec,
+                Ok(None) => return Ok(()),
+                Err(SignalError::Undecryptable { ref source, ref info })
+                    if is_resendable_protocol_error(source) =>
+                {
+                    log::warn!("Undecryptable envelope (resendable protocol error); requesting resend");
+                    self.events.on_undecryptable((**info).clone());
+                    return Ok(());
+                }
+                Err(SignalError::Undecryptable { source, .. }) => {
+                    return Err(SignalError::Protocol(source).into());
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
         };
 
         if !validate_decrypted_content(&decrypted, self.aci, env_type) {
@@ -356,6 +404,7 @@ impl ReceiveLoop {
                 .map_err(SignalError::from)?;
             let remote_addr = ProtocolAddress::new(sender_aci_str.clone(), sender_device_id);
             let mut aci_store = self.store.protocol_store(AccountKind::Aci);
+            let _session_guard = self.store.session_lock()?;
             futures::executor::block_on(process_sender_key_distribution_message(
                 &remote_addr,
                 &skdm,
@@ -388,10 +437,11 @@ impl ReceiveLoop {
             return Ok(());
         }
 
-        if let Some(new_msg) = self.processor.process(
+        if let Some(new_msg) = self.processor.process_with_timestamp(
             content,
             &sender_aci_str,
             decrypted.sender_e164.as_deref(),
+            Some(decrypted.server_timestamp as i64),
         )? {
             self.events.on_new_message(new_msg);
         }
@@ -429,7 +479,10 @@ impl ReceiveLoop {
     }
 
     fn is_addressed_to_pni(&self, envelope: &Envelope) -> bool {
-        if let Some(dest) = envelope.destination_service_id.as_deref()
+        if let Some(dest) = envelope
+            .destination_service_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
             && let Some(pni) = self.pni
         {
             return dest == pni.service_id_string();
@@ -512,11 +565,11 @@ async fn run_keepalive_monitor(
             return;
         }
 
-        power.hold_wakelock(KEEP_ALIVE_TIMEOUT_MS);
+        let _wl = WakeLockGuard::acquire(power.as_ref(), KEEP_ALIVE_TIMEOUT_MS);
         let res =
             SignalTransport::send_keepalive(&conn, Duration::from_millis(KEEP_ALIVE_TIMEOUT_MS))
                 .await;
-        power.release_wakelock();
+        drop(_wl);
 
         if let Err(e) = res {
             log::warn!("Keep-alive failed ({e}); forcing socket reconnect");

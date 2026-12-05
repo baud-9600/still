@@ -9,6 +9,8 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.IBinder
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
@@ -16,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.io.File
 
 /**
  * Keeps the process, and with it the socket to Signal, alive in the background. There is
@@ -23,14 +26,22 @@ import kotlinx.coroutines.launch
  */
 class ConnectionService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate() {
         super.onCreate()
         Notifier.createChannels(this)
         startForeground(Notifier.CONNECTION_ID, Notifier.connection(this, "Connecting…"))
         val client = SignalClient.get(this)
+        registerNetworkWatcher(client)
         scope.launch {
-            if (!client.load()) {
+            val linked = try {
+                client.load()
+            } catch (t: Throwable) {
+                Log.e("StillService", "Could not open Still store: ${t.javaClass.simpleName}")
+                false
+            }
+            if (!linked) {
                 stopSelf()
                 return@launch
             }
@@ -38,6 +49,25 @@ class ConnectionService : Service() {
             client.connection.collect { state ->
                 getSystemService(NotificationManager::class.java).notify(Notifier.CONNECTION_ID, Notifier.connection(this@ConnectionService, state))
             }
+        }
+    }
+
+    private fun registerNetworkWatcher(client: SignalClient) {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            private var seenFirst = false
+            override fun onAvailable(network: Network) {
+                if (seenFirst) client.notifyNetworkChanged() else seenFirst = true
+            }
+            override fun onLost(network: Network) {
+                client.notifyNetworkChanged()
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (t: Throwable) {
+            Log.w("StillService", "Could not register network callback: ${t.javaClass.simpleName}")
         }
     }
 
@@ -50,6 +80,11 @@ class ConnectionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        networkCallback?.let { cb ->
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
+        runCatching { File(cacheDir, "open").deleteRecursively() }
         scope.cancel()
         super.onDestroy()
     }
@@ -69,6 +104,8 @@ class ConnectionService : Service() {
 /** Restarts the connection after a reboot or an app update. Starting does nothing if no account is linked. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         ConnectionService.start(context)
     }
 }

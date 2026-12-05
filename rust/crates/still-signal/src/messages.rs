@@ -8,7 +8,7 @@ use libsignal_core::ServiceId;
 use libsignal_net::chat::ChatConnection;
 use libsignal_net_chat::api::messages::{
     MismatchedDeviceError, SealedSendFailure, SingleOutboundSealedSenderMessage,
-    SingleOutboundUnsealedMessage, UnsealedMessageContents, UnsealedSendFailure,
+    SingleOutboundUnsealedMessage, UnsealedMessageContents, UnsealedSendFailure, UploadTooLarge,
     UserBasedSendAuthorization,
 };
 use libsignal_net_chat::api::{Auth, RequestError, Unauth, UploadForm, UserBasedAuthorization};
@@ -31,6 +31,8 @@ pub enum SendApiOutcome {
     NotFound,
     /// Server asked us to slow down (429).
     RateLimited(Duration),
+    /// The underlying WebSocket was already disconnected (allows callers to evict/fallback).
+    Disconnected,
     /// Transient network/server/timeout failure: keep queued and retry later.
     RetryableNetwork(String),
 }
@@ -75,6 +77,7 @@ pub async fn send_sealed_message(
         Err(RequestError::RetryLater(rl)) => {
             SendApiOutcome::RateLimited(Duration::from_secs(u64::from(rl.retry_after_seconds)))
         }
+        Err(RequestError::Disconnected(_)) => SendApiOutcome::Disconnected,
         Err(other) => SendApiOutcome::RetryableNetwork(format!("{other:?}")),
     }
 }
@@ -111,6 +114,7 @@ pub async fn send_unsealed_message<T: UnsealedMessageContents>(
         Err(RequestError::RetryLater(rl)) => {
             SendApiOutcome::RateLimited(Duration::from_secs(u64::from(rl.retry_after_seconds)))
         }
+        Err(RequestError::Disconnected(_)) => SendApiOutcome::Disconnected,
         Err(other) => SendApiOutcome::RetryableNetwork(format!("{other:?}")),
     }
 }
@@ -138,6 +142,7 @@ pub async fn send_sync_message<T: UnsealedMessageContents>(
         Err(RequestError::RetryLater(rl)) => {
             SendApiOutcome::RateLimited(Duration::from_secs(u64::from(rl.retry_after_seconds)))
         }
+        Err(RequestError::Disconnected(_)) => SendApiOutcome::Disconnected,
         Err(other) => SendApiOutcome::RetryableNetwork(format!("{other:?}")),
     }
 }
@@ -156,6 +161,10 @@ pub async fn get_attachment_upload_form(
         RequestError::RetryLater(rl) => {
             SignalError::RateLimited(Duration::from_secs(u64::from(rl.retry_after_seconds)))
         }
+        RequestError::Other(UploadTooLarge) => SignalError::HttpStatus {
+            endpoint: "/v4/attachments/form/upload",
+            status: 413,
+        },
         other => SignalError::Transport(other.to_string()),
     })
 }

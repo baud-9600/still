@@ -40,10 +40,11 @@ impl log::Log for FfiLogger {
         if !target.starts_with("still_") {
             return;
         }
-        if let Some(lock) = LOG_SINK.get()
-            && let Ok(guard) = lock.read()
-            && let Some(cb) = guard.as_ref()
-        {
+        let cb = LOG_SINK
+            .get()
+            .and_then(|lock| lock.read().ok())
+            .and_then(|guard| guard.as_ref().map(Arc::clone));
+        if let Some(cb) = cb {
             let level = match record.level() {
                 log::Level::Error => 6,
                 log::Level::Warn => 5,
@@ -69,6 +70,14 @@ fn install_logger(cb: Arc<dyn FfiEventCallback>) {
         let _ = log::set_logger(&FFI_LOGGER);
         log::set_max_level(log::LevelFilter::Info);
     });
+}
+
+fn clear_logger() {
+    if let Some(slot) = LOG_SINK.get()
+        && let Ok(mut guard) = slot.write()
+    {
+        *guard = None;
+    }
 }
 
 // --- BoltFFI Data Types ---
@@ -304,6 +313,7 @@ pub trait FfiPlatformPower: Send + Sync {
     fn hold_wakelock(&self, millis: i64);
     fn release_wakelock(&self);
     fn sleep_awake(&self, millis: i64);
+    fn cancel_sleep(&self);
 }
 
 #[export]
@@ -336,6 +346,10 @@ impl PlatformPower for PowerAdapter {
 
     fn sleep_awake(&self, millis: u64) {
         self.0.sleep_awake(millis as i64);
+    }
+
+    fn cancel_sleep(&self) {
+        self.0.cancel_sleep();
     }
 }
 
@@ -440,7 +454,7 @@ impl StillCore {
         power: Arc<dyn FfiPlatformPower>,
         events: Arc<dyn FfiEventCallback>,
     ) -> Result<Self, StillFfiError> {
-        install_logger(Arc::clone(&events));
+        let log_cb = Arc::clone(&events);
         let key = Zeroizing::new(db_key);
         let engine = StillEngine::open_or_migrate(
             Path::new(&db_path),
@@ -451,6 +465,7 @@ impl StillCore {
             Arc::new(EventAdapter(events)),
         )
         .map_err(to_ffi_err)?;
+        install_logger(log_cb);
         Ok(Self { inner: engine })
     }
 
@@ -467,8 +482,13 @@ impl StillCore {
         self.inner.start_receiving().map_err(to_ffi_err)
     }
 
+    pub fn notify_network_changed(&self) {
+        self.inner.notify_network_changed();
+    }
+
     pub fn shutdown(&self) {
         self.inner.shutdown();
+        clear_logger();
     }
 
     // --- Settings ---
@@ -543,37 +563,12 @@ impl StillCore {
 
     pub fn messages(&self, thread_id: i64, limit: i32) -> Result<Vec<FfiChatMessage>, StillFfiError> {
         let list = self.inner.messages(thread_id, limit).map_err(to_ffi_err)?;
-        Ok(list
-            .into_iter()
-            .map(|m| FfiChatMessage {
-                id: m.id,
-                outgoing: m.outgoing,
-                sender: m.sender,
-                body: m.body,
-                sent_at: m.sent_at,
-                status: m.status,
-                edited: m.edited,
-                quote: m.quote,
-                reactions: m.reactions,
-                attachments: m
-                    .attachments
-                    .into_iter()
-                    .map(|a| FfiChatAttachment {
-                        id: a.id,
-                        kind: match a.kind {
-                            AttachmentKind::Photo => FfiAttachmentKind::Photo,
-                            AttachmentKind::Voice => FfiAttachmentKind::Voice,
-                            AttachmentKind::File => FfiAttachmentKind::File,
-                        },
-                        path: a.path,
-                        name: a.name,
-                        size: a.size,
-                        content_type: a.content_type,
-                    })
-                    .collect(),
-                is_event: m.is_event,
-            })
-            .collect())
+        Ok(list.into_iter().map(map_chat_message).collect())
+    }
+
+    pub fn message(&self, message_id: i64) -> Result<Option<FfiChatMessage>, StillFfiError> {
+        let row = self.inner.message(message_id).map_err(to_ffi_err)?;
+        Ok(row.map(map_chat_message))
     }
 
     pub fn search(&self, query: String) -> Result<Vec<FfiSearchHit>, StillFfiError> {
@@ -597,6 +592,16 @@ impl StillCore {
     pub fn read_attachment_bytes(&self, local_path: String) -> Result<Vec<u8>, StillFfiError> {
         self.inner
             .read_attachment_bytes(&local_path)
+            .map_err(to_ffi_err)
+    }
+
+    pub fn decrypt_attachment_to_file(
+        &self,
+        local_path: String,
+        dest_path: String,
+    ) -> Result<(), StillFfiError> {
+        self.inner
+            .decrypt_attachment_to_file(&local_path, &dest_path)
             .map_err(to_ffi_err)
     }
 
@@ -902,6 +907,37 @@ fn map_thread(t: still_core::engine::ThreadSummary) -> FfiThreadSummary {
         pinned: t.pinned,
         blocked: t.blocked,
         archived: t.archived,
+    }
+}
+
+fn map_chat_message(m: still_core::engine::ChatMessage) -> FfiChatMessage {
+    FfiChatMessage {
+        id: m.id,
+        outgoing: m.outgoing,
+        sender: m.sender,
+        body: m.body,
+        sent_at: m.sent_at,
+        status: m.status,
+        edited: m.edited,
+        quote: m.quote,
+        reactions: m.reactions,
+        attachments: m
+            .attachments
+            .into_iter()
+            .map(|a| FfiChatAttachment {
+                id: a.id,
+                kind: match a.kind {
+                    AttachmentKind::Photo => FfiAttachmentKind::Photo,
+                    AttachmentKind::Voice => FfiAttachmentKind::Voice,
+                    AttachmentKind::File => FfiAttachmentKind::File,
+                },
+                path: a.path,
+                name: a.name,
+                size: a.size,
+                content_type: a.content_type,
+            })
+            .collect(),
+        is_event: m.is_event,
     }
 }
 

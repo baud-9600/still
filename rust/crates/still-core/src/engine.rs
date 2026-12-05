@@ -5,15 +5,17 @@
 //! consumed by Android (`still-ffi` / BoltFFI) and future desktop/CLI frontends.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libsignal_net::chat::ChatConnection;
+use libsignal_net::chat::server_requests::ServerEvent;
 use libsignal_protocol::Fingerprint;
 use prost::Message as _;
 use still_signal::SignalError;
 use still_signal::calling::TurnServerInfo;
-use still_signal::cipher::parse_aci;
+use still_signal::cipher::{UndecryptableEnvelope, parse_aci};
 use still_signal::env::LIBRARIES_UPDATED;
 use still_signal::proto::signalservice::{CallMessage, call_message};
 use still_signal::transport::SignalTransport;
@@ -239,6 +241,8 @@ impl EngineEventSink for NoopEngineEventSink {}
 // --- Internal running session state ---
 
 struct RunningSession {
+    aci: String,
+    device_id: i32,
     processor: Arc<EnvelopeProcessor>,
     attachments: Arc<AttachmentManager>,
     directory: Arc<Directory>,
@@ -248,6 +252,8 @@ struct RunningSession {
     send_notify: Arc<Notify>,
     expiry_notify: Arc<Notify>,
     stop_tx: watch::Sender<bool>,
+    stop_rx: watch::Receiver<bool>,
+    bridge_slot: Arc<StdMutex<Option<Weak<RunningSession>>>>,
 }
 
 /// Unified Still client engine.
@@ -299,14 +305,11 @@ impl StillEngine {
 
         let store = StillStore::open(db_path, &*key)?;
 
-        // Retain any legacy plaintext DB until Signal accepts our migrated credentials live;
-        // purge immediately once `ReceiveLoop` reaches `ConnectionState::Connected`.
+        // Retain any legacy plaintext DB and legacy plaintext attachments until Signal accepts our
+        // migrated credentials live (`ConnectionState::Connected` triggers async purge + vaulting).
         let legacy_pending = legacy_plaintext_path
             .filter(|p| p.exists())
             .map(Path::to_path_buf);
-
-        // Best-effort migration of any legacy plaintext attachments into AttachmentVault (.stla).
-        migrate_legacy_attachments(&store, &attachments_dir);
 
         let transport = Arc::new(SignalTransport::production()?);
         let runtime = RuntimeBuilder::new_multi_thread()
@@ -329,9 +332,24 @@ impl StillEngine {
         })
     }
 
-    /// Removes the migrated plaintext `still.db` (`-wal`, `-shm`) once the encrypted store is verified.
+    /// Removes the migrated plaintext `still.db` (`-wal`, `-shm`, `-journal`) and encrypts any
+    /// remaining legacy plaintext attachments into `AttachmentVault` (`.stla`).
     pub fn purge_legacy_plaintext(&self) {
         purge_legacy_db_slot(&self.legacy_db_pending_purge);
+        migrate_legacy_attachments(&self.store, &self.attachments_dir);
+    }
+
+    /// Notifies `libsignal-net` and `ReceiveLoop` of an Android network change (Wi-Fi / cellular),
+    /// flushing DNS caches, evicting any stale unauthenticated socket, and cancelling backoff sleep.
+    pub fn notify_network_changed(&self) {
+        self.transport.on_network_change();
+        if let Some(sess) = self.running_session() {
+            let unauth_slot = Arc::clone(&sess.unauth_ws);
+            self.runtime.spawn(async move {
+                evict_unauth_ws(&unauth_slot).await;
+            });
+            sess.receive_loop.notify_network_changed();
+        }
     }
 
     pub fn libraries_updated() -> &'static str {
@@ -358,15 +376,30 @@ impl StillEngine {
     }
 
     /// Starts the persistent receive loop, send queue, prekey refresh, disappearing-message
-    /// expiry loop, and pending history import if linked. Idempotent.
+    /// expiry loop, and pending history import if linked. Restarts cleanly if credentials changed
+    /// (e.g. re-link) or if the previous session stopped (e.g. after `AuthFailed`).
     pub fn start_receiving(&self) -> Result<bool> {
         let mut guard = self.session.lock().unwrap();
-        if guard.is_some() {
-            return Ok(true);
-        }
         let Some(info) = self.account_info()? else {
             return Ok(false);
         };
+        if let Some(existing) = guard.as_ref() {
+            if existing.aci == info.aci
+                && existing.device_id == info.device_id
+                && !*existing.stop_rx.borrow()
+            {
+                return Ok(true);
+            }
+            // Previous session exited or credentials changed: tear it down cleanly first.
+            let _ = existing.stop_tx.send(true);
+            *existing.bridge_slot.lock().unwrap() = None;
+            let unauth_slot = Arc::clone(&existing.unauth_ws);
+            self.runtime.spawn(async move {
+                evict_unauth_ws(&unauth_slot).await;
+            });
+            self.power.cancel_sleep();
+            *guard = None;
+        }
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let send_notify = Arc::new(Notify::new());
@@ -389,22 +422,24 @@ impl StillEngine {
             Arc::clone(&self.power),
         )?);
 
-        // BridgeSink routes internal ReceiveLoop/EnvelopeProcessor events across Rust subsystems
-        // and forwards UI-level notifications to `self.events`.
-        let bridge_slot: Arc<StdMutex<Option<Arc<RunningSession>>>> = Arc::new(StdMutex::new(None));
+        // BridgeSink holds a `Weak<RunningSession>` to avoid any strong reference cycle on shutdown.
+        let bridge_slot: Arc<StdMutex<Option<Weak<RunningSession>>>> =
+            Arc::new(StdMutex::new(None));
         let bridge = Arc::new(EngineBridgeSink {
             store: self.store.clone(),
             transport: Arc::clone(&self.transport),
+            attachments_dir: self.attachments_dir.clone(),
             events: Arc::clone(&self.events),
             runtime_handle: self.runtime.handle().clone(),
             session_slot: Arc::clone(&bridge_slot),
             legacy_db_pending_purge: Arc::clone(&self.legacy_db_pending_purge),
+            last_prekey_check_ms: AtomicI64::new(0),
             prekey_loop_started: StdMutex::new(false),
         });
 
         let processor = Arc::new(EnvelopeProcessor::new(
             self.store.clone(),
-            info.aci,
+            info.aci.clone(),
             bridge.clone(),
         ));
         let receive_loop = Arc::new(ReceiveLoop::from_store(
@@ -416,6 +451,8 @@ impl StillEngine {
         )?);
 
         let session = Arc::new(RunningSession {
+            aci: info.aci,
+            device_id: info.device_id,
             processor,
             attachments,
             directory,
@@ -425,8 +462,10 @@ impl StillEngine {
             send_notify,
             expiry_notify,
             stop_tx,
+            stop_rx: stop_rx.clone(),
+            bridge_slot: Arc::clone(&bridge_slot),
         });
-        *bridge_slot.lock().unwrap() = Some(Arc::clone(&session));
+        *bridge_slot.lock().unwrap() = Some(Arc::downgrade(&session));
         *guard = Some(Arc::clone(&session));
         drop(guard);
 
@@ -436,6 +475,9 @@ impl StillEngine {
             let rx = stop_rx.clone();
             self.runtime.spawn(async move {
                 sess.receive_loop.run(rx).await;
+                // Mark session stopped so a subsequent `start_receiving()` (e.g. after re-link)
+                // cleanly spins up a fresh session instead of thinking this one is still live.
+                let _ = sess.stop_tx.send(true);
             });
         }
 
@@ -544,26 +586,26 @@ impl StillEngine {
             let transport = Arc::clone(&self.transport);
             let sess = Arc::clone(&session);
             let events = Arc::clone(&self.events);
+            let rx = stop_rx.clone();
             self.runtime.spawn(async move {
-                // Wait briefly for the first authenticated socket if a history key is pending.
                 let has_pending = store
-                    .with_conn(|c| Ok(AccountDao::new(c).get_bytes(keys::HISTORY_EPHEMERAL_KEY)?.is_some()))
+                    .with_conn(|c| {
+                        Ok(AccountDao::new(c)
+                            .get_bytes(keys::HISTORY_EPHEMERAL_KEY)?
+                            .is_some())
+                    })
                     .unwrap_or(false);
                 if !has_pending {
                     return;
                 }
-                for _ in 0..60 {
-                    if let Some(auth_ws) = sess.receive_loop.active_connection().await {
-                        history::run_if_pending(&transport, &auth_ws, &store, |status| {
-                            events.on_history_status(status.map(ToOwned::to_owned));
-                            events.on_data_changed();
-                        })
-                        .await;
-                        sess.directory.refresh(&auth_ws).await;
-                        events.on_data_changed();
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                history::run_if_pending(&transport, &sess.receive_loop, rx, &store, |status| {
+                    events.on_history_status(status.map(ToOwned::to_owned));
+                    events.on_data_changed();
+                })
+                .await;
+                if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                    sess.directory.refresh(&auth_ws).await;
+                    events.on_data_changed();
                 }
             });
         }
@@ -574,7 +616,13 @@ impl StillEngine {
     pub fn shutdown(&self) {
         if let Some(sess) = self.session.lock().unwrap().take() {
             let _ = sess.stop_tx.send(true);
+            *sess.bridge_slot.lock().unwrap() = None;
+            let unauth_slot = Arc::clone(&sess.unauth_ws);
+            self.runtime.spawn(async move {
+                evict_unauth_ws(&unauth_slot).await;
+            });
         }
+        self.power.cancel_sleep();
         self.cancel_linking();
     }
 
@@ -769,6 +817,101 @@ impl StillEngine {
             .collect())
     }
 
+    /// Returns a single message by ID (works for messages older than the default chat page window).
+    pub fn message(&self, message_id: i64) -> Result<Option<ChatMessage>> {
+        let lookup = self.store.with_conn(|conn| {
+            let dao = ChatDao::new(conn);
+            let Some(row) = dao.message(message_id)? else {
+                return Ok(None);
+            };
+            let self_aci = AccountDao::new(conn).aci()?;
+            let sender = match row.sender_id {
+                None => None,
+                Some(sid) => {
+                    let rec = dao.recipient(sid)?;
+                    Some(
+                        rec.and_then(|r| r.name.or(r.profile_name).or(r.e164))
+                            .unwrap_or_else(|| "Unknown".to_owned()),
+                    )
+                }
+            };
+            let quote = match row.quote_text {
+                Some(qt) => {
+                    let author = match row.quote_author_id {
+                        Some(qid) => match dao.recipient(qid)? {
+                            Some(r)
+                                if r.aci.is_some()
+                                    && r.aci.as_deref() == self_aci.as_deref() =>
+                            {
+                                "You".to_owned()
+                            }
+                            Some(r) => r
+                                .name
+                                .or(r.profile_name)
+                                .or(r.e164)
+                                .unwrap_or_else(|| "Unknown".to_owned()),
+                            None => "Unknown".to_owned(),
+                        },
+                        None => "Unknown".to_owned(),
+                    };
+                    Some(format!("{author}: {qt}"))
+                }
+                None => None,
+            };
+            let files = dao.attachments_of(message_id)?;
+            let attachments = files
+                .into_iter()
+                .map(|f| {
+                    let kind = if f.voice_note {
+                        AttachmentKind::Voice
+                    } else if f.content_type.starts_with("image/") {
+                        AttachmentKind::Photo
+                    } else {
+                        AttachmentKind::File
+                    };
+                    let default_name = match kind {
+                        AttachmentKind::Photo => "Photo",
+                        AttachmentKind::Voice => "Voice",
+                        AttachmentKind::File => "File",
+                    };
+                    ChatAttachment {
+                        id: f.id,
+                        kind,
+                        path: f.local_path,
+                        name: f.file_name.unwrap_or_else(|| default_name.to_owned()),
+                        size: f.size,
+                        content_type: f.content_type,
+                    }
+                })
+                .collect();
+            let mut reactions_stmt = conn.prepare(
+                "SELECT emoji FROM reaction WHERE messageId = ?1 ORDER BY rowid",
+            )?;
+            let reaction_list: Vec<String> = reactions_stmt
+                .query_map([message_id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let reactions = if reaction_list.is_empty() {
+                None
+            } else {
+                Some(reaction_list.join(" "))
+            };
+            Ok(Some(ChatMessage {
+                id: row.id,
+                outgoing: row.sender_id.is_none(),
+                sender,
+                body: row.body.unwrap_or_default(),
+                sent_at: row.sent_at,
+                status: row.status.clamp(0, 4),
+                edited: row.edited,
+                quote,
+                reactions,
+                attachments,
+                is_event: row.kind == 1,
+            }))
+        })?;
+        Ok(lookup)
+    }
+
     pub fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
         let trimmed = query.trim();
         if trimmed.chars().count() < 2 {
@@ -859,6 +1002,17 @@ impl StillEngine {
         Ok(manager.read_attachment_bytes(Path::new(local_path))?.to_vec())
     }
 
+    /// Streams decryption of a local attachment file into `dest_path` without buffering the whole
+    /// attachment in RAM (for launching external file viewers safely on large attachments).
+    pub fn decrypt_attachment_to_file(&self, local_path: &str, dest_path: &str) -> Result<()> {
+        let manager = AttachmentManager::new(
+            self.store.clone(),
+            Arc::clone(&self.transport),
+            self.attachments_dir.clone(),
+        );
+        manager.decrypt_attachment_to_file(Path::new(local_path), Path::new(dest_path))
+    }
+
     // --- Commands ---
 
     pub fn send_text(&self, thread_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> {
@@ -872,8 +1026,9 @@ impl StillEngine {
         Ok(())
     }
 
-    /// Encrypts a picked or recorded file into `AttachmentVault` (`.stla`), deletes the
-    /// plaintext source file, queues the outgoing message, and wakes the send queue.
+    /// Streams encryption of a picked or recorded file into `AttachmentVault` (`.stla`), queues
+    /// the outgoing message, deletes the plaintext source file only after DB commit, and wakes
+    /// the send and expiry queues.
     pub fn send_file(
         &self,
         thread_id: i64,
@@ -882,20 +1037,26 @@ impl StillEngine {
         file_name: Option<&str>,
         voice_note: bool,
     ) -> Result<()> {
+        const MAX_OUTGOING_FILE_BYTES: u64 = 100 * 1024 * 1024;
         let src = Path::new(source_path);
-        let plaintext = Zeroizing::new(std::fs::read(src).map_err(still_store::StoreError::from)?);
-        let size = plaintext.len() as i64;
+        let file_len = std::fs::metadata(src)
+            .map_err(still_store::StoreError::from)?
+            .len();
+        if file_len > MAX_OUTGOING_FILE_BYTES {
+            return Err(SignalError::Config("attachment exceeds 100 MiB Signal limit").into());
+        }
         let manager = AttachmentManager::new(
             self.store.clone(),
             Arc::clone(&self.transport),
             self.attachments_dir.clone(),
         );
-        let stem = format!("out-{}", now_millis());
-        let vault_path = manager.vault_outgoing_bytes(&stem, &plaintext)?;
-        // Remove the temporary plaintext file immediately now that it is encrypted in the vault.
-        let _ = std::fs::remove_file(src);
+        let mut suffix = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut suffix);
+        let stem = format!("out-{}-{}", now_millis(), hex::encode(suffix));
+        let (vault_path, size_u64) = manager.vault_outgoing_file(&stem, src)?;
+        let size = size_u64 as i64;
 
-        self.processor_or_adhoc()?.outgoing(
+        let commit = self.processor_or_adhoc()?.outgoing(
             thread_id,
             None,
             None,
@@ -909,8 +1070,16 @@ impl StillEngine {
                 voice_note,
                 local_path: Some(vault_path.to_string_lossy().into_owned()),
             }),
-        )?;
+        );
+        if let Err(err) = commit {
+            let _ = std::fs::remove_file(&vault_path);
+            return Err(err);
+        }
+        // Delete the plaintext staging file only after the encrypted vault copy is committed in DB.
+        let _ = std::fs::remove_file(src);
+
         if let Some(sess) = self.running_session() {
+            sess.expiry_notify.notify_one();
             sess.send_notify.notify_one();
         }
         self.events.on_data_changed();
@@ -1010,20 +1179,20 @@ impl StillEngine {
             if let Some(auth_ws) = sess.receive_loop.active_connection().await {
                 let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
                 let rev_ts = now_millis();
-                if sess
-                    .send_queue
-                    .send_edit(
-                        &auth_ws,
-                        unauth.as_deref(),
-                        &thread,
-                        msg.sent_at,
-                        msg.expires_in,
-                        &text,
-                        rev_ts,
-                    )
-                    .await
-                    .is_ok()
-                {
+                if matches!(
+                    sess.send_queue
+                        .send_edit(
+                            &auth_ws,
+                            unauth.as_deref(),
+                            &thread,
+                            msg.sent_at,
+                            msg.expires_in,
+                            &text,
+                            rev_ts,
+                        )
+                        .await,
+                    Ok(true)
+                ) {
                     let _ = sess.processor.edit_locally(message_id, &text, rev_ts);
                     events.on_data_changed();
                 }
@@ -1062,12 +1231,12 @@ impl StillEngine {
         self.runtime.spawn(async move {
             if let Some(auth_ws) = sess.receive_loop.active_connection().await {
                 let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
-                if sess
-                    .send_queue
-                    .delete_for_everyone(&auth_ws, unauth.as_deref(), &thread, msg.sent_at)
-                    .await
-                    .is_ok()
-                {
+                if matches!(
+                    sess.send_queue
+                        .delete_for_everyone(&auth_ws, unauth.as_deref(), &thread, msg.sent_at)
+                        .await,
+                    Ok(true)
+                ) {
                     let _ = sess.processor.delete_locally(message_id);
                     events.on_data_changed();
                 }
@@ -1421,16 +1590,22 @@ pub fn run_live_connect_check() -> Result<String> {
 struct EngineBridgeSink {
     store: StillStore,
     transport: Arc<SignalTransport>,
+    attachments_dir: PathBuf,
     events: Arc<dyn EngineEventSink>,
     runtime_handle: tokio::runtime::Handle,
-    session_slot: Arc<StdMutex<Option<Arc<RunningSession>>>>,
+    session_slot: Arc<StdMutex<Option<Weak<RunningSession>>>>,
     legacy_db_pending_purge: Arc<StdMutex<Option<PathBuf>>>,
+    last_prekey_check_ms: AtomicI64,
     prekey_loop_started: StdMutex<bool>,
 }
 
 impl EngineBridgeSink {
     fn session(&self) -> Option<Arc<RunningSession>> {
-        self.session_slot.lock().unwrap().clone()
+        self.session_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 }
 
@@ -1438,10 +1613,41 @@ impl EventSink for EngineBridgeSink {
     fn on_connection_state(&self, state: ConnectionState) {
         self.events.on_connection_state(state.label().to_owned());
         if state == ConnectionState::Connected {
-            purge_legacy_db_slot(&self.legacy_db_pending_purge);
+            let legacy_slot = Arc::clone(&self.legacy_db_pending_purge);
+            let store = self.store.clone();
+            let att_dir = self.attachments_dir.clone();
+            self.runtime_handle.spawn_blocking(move || {
+                purge_legacy_db_slot(&legacy_slot);
+                migrate_legacy_attachments(&store, &att_dir);
+            });
             if let Some(sess) = self.session() {
                 sess.send_notify.notify_one();
+                // Wall-clock prekey check (survives Android Doze pausing monotonic timers).
+                const PREKEY_CHECK_INTERVAL_MS: i64 = 12 * 3600 * 1000;
+                let now = now_millis();
+                let last = self.last_prekey_check_ms.load(Ordering::Relaxed);
+                if last > 0 && now.saturating_sub(last) >= PREKEY_CHECK_INTERVAL_MS {
+                    self.last_prekey_check_ms.store(now, Ordering::Relaxed);
+                    let store = self.store.clone();
+                    let sess = Arc::clone(&sess);
+                    self.runtime_handle.spawn(async move {
+                        if let Some(auth_ws) = sess.receive_loop.active_connection().await
+                            && let Err(e) = PreKeyManager::new(store)
+                                .refresh_if_necessary(&auth_ws)
+                                .await
+                        {
+                            log::warn!("prekey refresh failed: {e}");
+                        }
+                    });
+                }
             }
+        } else if state == ConnectionState::Disconnected
+            && let Some(sess) = self.session()
+        {
+            let unauth_slot = Arc::clone(&sess.unauth_ws);
+            self.runtime_handle.spawn(async move {
+                evict_unauth_ws(&unauth_slot).await;
+            });
         }
     }
 
@@ -1467,17 +1673,31 @@ impl EventSink for EngineBridgeSink {
         let mut started = self.prekey_loop_started.lock().unwrap();
         if !*started {
             *started = true;
+            self.last_prekey_check_ms
+                .store(now_millis(), Ordering::Relaxed);
             let store = self.store.clone();
             let sess = Arc::clone(&sess);
+            let mut rx = sess.stop_rx.clone();
             self.runtime_handle.spawn(async move {
                 let manager = PreKeyManager::new(store);
                 loop {
-                    if let Some(auth_ws) = sess.receive_loop.active_connection().await
-                        && let Err(e) = manager.refresh_if_necessary(&auth_ws).await
-                    {
-                        log::warn!("prekey refresh failed: {e}");
+                    if *rx.borrow() {
+                        break;
                     }
-                    tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
+                    let wait = if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                        if let Err(e) = manager.refresh_if_necessary(&auth_ws).await {
+                            log::warn!("prekey refresh failed: {e}");
+                            Duration::from_secs(300)
+                        } else {
+                            Duration::from_secs(12 * 3600)
+                        }
+                    } else {
+                        Duration::from_secs(60)
+                    };
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = rx.changed() => break,
+                    }
                 }
             });
         }
@@ -1530,6 +1750,9 @@ impl EventSink for EngineBridgeSink {
     }
 
     fn on_read_elsewhere(&self, thread_id: i64) {
+        if let Some(sess) = self.session() {
+            sess.expiry_notify.notify_one();
+        }
         self.events.on_read_elsewhere(thread_id);
         self.events.on_data_changed();
     }
@@ -1538,15 +1761,13 @@ impl EventSink for EngineBridgeSink {
         self.events.on_typing(thread_id, started);
     }
 
-    fn on_undecryptable(&self, envelope_bytes: Vec<u8>) {
+    fn on_undecryptable(&self, info: UndecryptableEnvelope) {
         let Some(sess) = self.session() else {
             return;
         };
         self.runtime_handle.spawn(async move {
             if let Some(auth_ws) = sess.receive_loop.active_connection().await {
-                sess.send_queue
-                    .request_resend(&auth_ws, &envelope_bytes)
-                    .await;
+                sess.send_queue.request_resend(&auth_ws, &info).await;
             }
         });
     }
@@ -1620,6 +1841,7 @@ impl EventSink for EngineBridgeSink {
         let Some(sess) = self.session() else {
             return;
         };
+        sess.expiry_notify.notify_one();
         let events = Arc::clone(&self.events);
         self.runtime_handle.spawn(async move {
             if sess.attachments.fetch_new().await.unwrap_or(0) > 0 {
@@ -1629,18 +1851,38 @@ impl EventSink for EngineBridgeSink {
     }
 }
 
+async fn evict_unauth_ws(slot: &Arc<AsyncMutex<Option<Arc<ChatConnection>>>>) {
+    let conn = slot.lock().await.take();
+    if let Some(conn) = conn {
+        conn.disconnect().await;
+    }
+}
+
 async fn get_or_connect_unauth(
     transport: &SignalTransport,
-    slot: &AsyncMutex<Option<Arc<ChatConnection>>>,
+    slot: &Arc<AsyncMutex<Option<Arc<ChatConnection>>>>,
 ) -> Option<Arc<ChatConnection>> {
     let mut guard = slot.lock().await;
     if let Some(existing) = guard.as_ref() {
         return Some(Arc::clone(existing));
     }
     match tokio::time::timeout(Duration::from_secs(15), transport.connect_unauthenticated()).await {
-        Ok(Ok((conn, _events))) => {
+        Ok(Ok((conn, mut events))) => {
             let conn = Arc::new(conn);
             *guard = Some(Arc::clone(&conn));
+            let watched = Arc::clone(&conn);
+            let slot_clone = Arc::clone(slot);
+            tokio::spawn(async move {
+                while let Some(evt) = events.recv().await {
+                    if matches!(evt, ServerEvent::Stopped(_)) {
+                        break;
+                    }
+                }
+                let mut g = slot_clone.lock().await;
+                if g.as_ref().is_some_and(|c| Arc::ptr_eq(c, &watched)) {
+                    *g = None;
+                }
+            });
             Some(conn)
         }
         _ => None,
@@ -1773,6 +2015,7 @@ fn purge_legacy_db_slot(slot: &StdMutex<Option<PathBuf>>) {
         let _ = std::fs::remove_file(&legacy);
         let _ = std::fs::remove_file(format!("{}-wal", legacy.display()));
         let _ = std::fs::remove_file(format!("{}-shm", legacy.display()));
+        let _ = std::fs::remove_file(format!("{}-journal", legacy.display()));
         log::info!("Purged legacy plaintext database after live Signal authentication");
     }
 }
@@ -1794,11 +2037,8 @@ fn migrate_legacy_attachments(store: &StillStore, attachments_dir: &Path) {
         if !old_path.exists() {
             continue;
         }
-        let Ok(raw) = std::fs::read(old_path) else {
-            continue;
-        };
         let new_path = attachments_dir.join(format!("mig-{}.stla", row.id));
-        if vault.write_encrypted(&new_path, &raw).is_ok() {
+        if vault.encrypt_file(old_path, &new_path).is_ok() {
             let new_str = new_path.to_string_lossy().into_owned();
             if store
                 .with_conn(|c| ChatDao::new(c).set_attachment_path(row.id, &new_str))
@@ -1806,6 +2046,8 @@ fn migrate_legacy_attachments(store: &StillStore, attachments_dir: &Path) {
             {
                 let _ = std::fs::remove_file(old_path);
                 migrated += 1;
+            } else {
+                let _ = std::fs::remove_file(&new_path);
             }
         }
     }

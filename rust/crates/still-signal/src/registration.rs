@@ -114,6 +114,13 @@ pub async fn fetch_svr2_auth(auth_ws: &ChatConnection) -> Result<SvrAuth> {
 /// Normalizes a Signal PIN (trims surrounding whitespace, strips ASCII whitespace for numeric PINs).
 pub fn normalize_pin(pin: &str) -> Zeroizing<Vec<u8>> {
     let trimmed = pin.trim();
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || c.is_ascii_whitespace())
+    {
+        let compact: String = trimmed.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        return Zeroizing::new(compact.into_bytes());
+    }
     Zeroizing::new(trimmed.as_bytes().to_vec())
 }
 
@@ -258,5 +265,11 @@ mod tests {
         let enc = encrypt_profile_field(&key, "Ada", 53).unwrap();
         let dec = decrypt_profile_name(&key, &enc).unwrap();
         assert_eq!(dec.as_deref(), Some("Ada"));
+    }
+
+    #[test]
+    fn normalize_pin_strips_whitespace_only_for_numeric_pins() {
+        assert_eq!(normalize_pin(" 12 34 56 ").as_slice(), b"123456");
+        assert_eq!(normalize_pin("  abc def  ").as_slice(), b"abc def");
     }
 }

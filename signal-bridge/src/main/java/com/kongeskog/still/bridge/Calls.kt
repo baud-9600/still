@@ -2,9 +2,12 @@ package com.kongeskog.still.bridge
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.os.PowerManager
 import android.util.Log
 import com.kongeskog.still.bridge.rust.FfiCallHangupKind
 import com.kongeskog.still.bridge.rust.FfiIncomingCall
@@ -48,7 +51,6 @@ data class CallState(
 internal class Calls(
     private val context: Context,
     private val core: StillCore,
-    private val power: Power,
     private val selfAci: String,
     private val selfDeviceId: Int,
     private val onState: (CallState) -> Unit,
@@ -60,7 +62,25 @@ internal class Calls(
 
     // RingRTC is not thread-safe; everything that touches it runs on this single thread.
     private val executor = Executors.newSingleThreadExecutor { Thread(it, "still-call").apply { isDaemon = true } }
+    // Ordered signaling sender so ICE candidates / hangup cannot overtake Offer/Answer.
+    private val signalingExecutor = Executors.newSingleThreadExecutor { Thread(it, "still-call-sig").apply { isDaemon = true } }
+    // Dedicated IO worker for TURN server fetches so `executor` never stalls for 20 s.
+    private val ioExecutor = Executors.newSingleThreadExecutor { Thread(it, "still-call-io").apply { isDaemon = true } }
+
     private val audio = context.getSystemService(AudioManager::class.java)
+    private val callWakeLock = context.getSystemService(PowerManager::class.java)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "still:call")
+        .apply { setReferenceCounted(false) }
+    private val audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build(),
+        )
+        .setOnAudioFocusChangeListener { }
+        .build()
+
     private val manager: CallManager? = try {
         CallManager.initialize(context, EngineLog, emptyMap())
         CallManager.createCallManager(this)?.also { it.setSelfUuid(UUID.fromString(selfAci)) }
@@ -100,11 +120,18 @@ internal class Calls(
             val remote = peerFor(aci, offer.callId) ?: return@let
             val keys = core.callIdentityKeys(aci) ?: return@let
             val type = if (offer.video) CallManager.CallMediaType.VIDEO_CALL else CallManager.CallMediaType.AUDIO_CALL
-            if (peer == null) peer = remote
-            engine.receivedOffer(
-                remote.callId, remote, senderDevice, offer.opaque, call.ageSeconds, type,
-                selfDeviceId, keys.remotePublicKey32, keys.localPublicKey32,
-            )
+            val wasIdle = peer == null
+            if (wasIdle) peer = remote
+            try {
+                engine.receivedOffer(
+                    remote.callId, remote, senderDevice, offer.opaque, call.ageSeconds, type,
+                    selfDeviceId, keys.remotePublicKey32, keys.localPublicKey32,
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "Receiving call offer failed: ${t.javaClass.simpleName}")
+                if (wasIdle && peer === remote) peer = null
+                return@let
+            }
         }
         val current = peer?.takeIf { it.aci == aci }
         call.answer?.let { answer ->
@@ -139,27 +166,51 @@ internal class Calls(
     }
 
     /** Starts a voice call to the person a conversation is with. */
-    fun start(threadId: Long) = run("Starting a call") { engine ->
-        if (peer != null) return@run
-        val info = core.callPeerForThread(threadId) ?: return@run
-        if (info.aci == selfAci || info.blocked) return@run
+    fun start(threadId: Long) = executor.execute {
+        val engine = manager ?: return@execute
+        if (peer != null) return@execute
+        val info = try { core.callPeerForThread(threadId) } catch (_: Throwable) { null } ?: return@execute
+        if (info.aci == selfAci || info.blocked) return@execute
         val remote = Peer(info.aci, threadId, info.name, CallId(SecureRandom().nextLong()))
         peer = remote
+        configureCallAudio(speaker = false)
         update { CallState(CallPhase.Calling, threadId, remote.name) }
-        engine.call(remote, CallManager.CallMediaType.AUDIO_CALL, selfDeviceId)
+        try {
+            engine.call(remote, CallManager.CallMediaType.AUDIO_CALL, selfDeviceId)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Starting a call failed: ${t.javaClass.simpleName}")
+            ended()
+        }
     }
 
-    fun accept() = run("Answering") { engine ->
-        val remote = peer ?: return@run
+    fun accept() = executor.execute {
+        val engine = manager ?: run { ended(); return@execute }
+        val remote = peer ?: return@execute
         stopRinging()
+        configureCallAudio(speaker = state.speaker)
         update { it.copy(phase = CallPhase.Connecting) }
-        engine.acceptCall(remote.callId)
+        try {
+            engine.acceptCall(remote.callId)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Answering failed: ${t.javaClass.simpleName}")
+            ended()
+        }
     }
 
     /** Declines a ringing call or ends the one in progress. */
-    fun hangUp() = run("Hanging up") { engine ->
-        if (peer == null) return@run
-        engine.hangup()
+    fun hangUp() = executor.execute {
+        val engine = manager
+        if (peer == null && state.phase == CallPhase.Idle) return@execute
+        if (engine == null) {
+            ended()
+            return@execute
+        }
+        try {
+            engine.hangup()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Hanging up failed: ${t.javaClass.simpleName}")
+            ended()
+        }
     }
 
     fun setMuted(muted: Boolean) = run("Muting") { engine ->
@@ -168,9 +219,46 @@ internal class Calls(
     }
 
     fun setSpeaker(on: Boolean) = executor.execute {
-        @Suppress("DEPRECATION")
-        audio.isSpeakerphoneOn = on
+        applySpeakerRouting(on)
         update { it.copy(speaker = on) }
+    }
+
+    fun close() = executor.execute {
+        if (peer != null || state.phase != CallPhase.Idle) {
+            try { manager?.hangup() } catch (_: Throwable) { }
+            ended()
+        }
+        try { manager?.close() } catch (_: Throwable) { }
+        signalingExecutor.shutdown()
+        ioExecutor.shutdown()
+    }
+
+    private fun configureCallAudio(speaker: Boolean) {
+        audio.requestAudioFocus(audioFocusRequest)
+        audio.mode = AudioManager.MODE_IN_COMMUNICATION
+        applySpeakerRouting(speaker)
+    }
+
+    private fun applySpeakerRouting(speaker: Boolean) {
+        try {
+            if (speaker) {
+                val device = audio.availableCommunicationDevices
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                if (device != null) {
+                    audio.setCommunicationDevice(device)
+                } else {
+                    @Suppress("DEPRECATION")
+                    audio.isSpeakerphoneOn = true
+                }
+            } else {
+                audio.clearCommunicationDevice()
+                @Suppress("DEPRECATION")
+                audio.isSpeakerphoneOn = false
+            }
+        } catch (_: Throwable) {
+            @Suppress("DEPRECATION")
+            audio.isSpeakerphoneOn = speaker
+        }
     }
 
     // RingRTC CallManager.Observer callbacks
@@ -180,31 +268,41 @@ internal class Calls(
         executor.execute {
             current.callId = callId
             peer = current
-            power.hold(2 * 3600_000L)
-            try {
-                val servers = core.fetchTurnServers().flatMap { info ->
-                    info.urlsWithIps.map { url ->
-                        PeerConnection.IceServer.builder(url).apply {
-                            info.username?.let(::setUsername)
-                            info.password?.let(::setPassword)
-                            info.hostname?.let(::setHostname)
-                        }.createIceServer()
-                    } + info.urls.map { url ->
-                        PeerConnection.IceServer.builder(url).apply {
-                            info.username?.let(::setUsername)
-                            info.password?.let(::setPassword)
-                        }.createIceServer()
+            callWakeLock.acquire(2 * 3600_000L)
+            ioExecutor.execute {
+                val servers = try {
+                    core.fetchTurnServers().flatMap { info ->
+                        info.urlsWithIps.map { url ->
+                            PeerConnection.IceServer.builder(url).apply {
+                                info.username?.let(::setUsername)
+                                info.password?.let(::setPassword)
+                                info.hostname?.let(::setHostname)
+                            }.createIceServer()
+                        } + info.urls.map { url ->
+                            PeerConnection.IceServer.builder(url).apply {
+                                info.username?.let(::setUsername)
+                                info.password?.let(::setPassword)
+                            }.createIceServer()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "TURN server lookup failed: ${t.javaClass.simpleName}")
+                    emptyList()
+                }
+                executor.execute {
+                    if (peer?.callId != callId) return@execute
+                    try {
+                        manager?.proceed(
+                            callId, context, egl ?: throw IllegalStateException("No graphics context"),
+                            AudioConfig(), VideoConfig(), NoVideo, NoVideo, NoCamera, servers,
+                            false, CallManager.DataMode.NORMAL, null, 0.toByte(), false, null,
+                        )
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Could not set up the call: ${t.javaClass.simpleName}")
+                        try { manager?.drop(callId) } catch (_: Throwable) { }
+                        ended()
                     }
                 }
-                manager?.proceed(
-                    callId, context, egl ?: throw IllegalStateException("No graphics context"),
-                    AudioConfig(), VideoConfig(), NoVideo, NoVideo, NoCamera, servers,
-                    false, CallManager.DataMode.NORMAL, null, 0.toByte(), false, null,
-                )
-            } catch (t: Throwable) {
-                Log.w(TAG, "Could not set up the call: ${t.javaClass.simpleName}")
-                try { manager?.drop(callId) } catch (_: Throwable) { }
-                ended()
             }
         }
     }
@@ -222,7 +320,7 @@ internal class Calls(
                 CallManager.CallEvent.REMOTE_RINGING -> update { it.copy(phase = CallPhase.Ringing) }
                 CallManager.CallEvent.LOCAL_CONNECTED, CallManager.CallEvent.REMOTE_CONNECTED -> {
                     stopRinging()
-                    audio.mode = AudioManager.MODE_IN_COMMUNICATION
+                    configureCallAudio(speaker = state.speaker)
                     try { manager?.setAudioEnable(!state.muted) } catch (_: Throwable) { }
                     if (state.connectedAt == null) update { it.copy(phase = CallPhase.Active, connectedAt = System.currentTimeMillis()) }
                 }
@@ -242,10 +340,10 @@ internal class Calls(
     private fun ended() {
         stopRinging()
         Notifier.cancelCall(context)
-        @Suppress("DEPRECATION")
-        audio.isSpeakerphoneOn = false
+        applySpeakerRouting(false)
         audio.mode = AudioManager.MODE_NORMAL
-        power.release()
+        audio.abandonAudioFocusRequest(audioFocusRequest)
+        if (callWakeLock.isHeld) callWakeLock.release()
         peer = null
         update { CallState() }
     }
@@ -257,7 +355,7 @@ internal class Calls(
 
     private fun sendAsync(callId: CallId, remote: Remote?, deliver: (Peer) -> Boolean) {
         val current = remote as? Peer ?: return
-        Thread {
+        signalingExecutor.execute {
             val ok = try {
                 deliver(current)
             } catch (t: Throwable) {
@@ -265,7 +363,7 @@ internal class Calls(
                 false
             }
             run("Reporting a send") { if (ok) it.messageSent(callId) else it.messageSendFailure(callId) }
-        }.start()
+        }
     }
 
     private fun target(device: Int?, broadcast: Boolean?): Int? = if (broadcast == true) null else device

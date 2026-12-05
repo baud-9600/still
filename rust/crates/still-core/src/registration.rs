@@ -237,8 +237,8 @@ pub async fn promote_to_primary(
         Err(RequestError::Timeout | RequestError::ServerSideError) => {
             return Err("No connection. Nothing was changed.".to_owned());
         }
-        Err(e) => {
-            log::warn!("Primary promotion refused: {e:?}");
+        Err(_) => {
+            log::warn!("Primary promotion refused by Signal");
             return Err("Signal refused promotion. Nothing was changed.".to_owned());
         }
     };

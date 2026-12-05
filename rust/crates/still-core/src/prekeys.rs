@@ -123,6 +123,11 @@ impl PreKeyManager {
             AccountKind::Pni => ServiceIdKind::Pni,
         };
 
+        // Persist the generated private key material BEFORE uploading public keys to Signal so a
+        // crash or network timeout after server acceptance can never leave the server serving
+        // prekeys whose private halves were never committed locally.
+        self.stage_plan_keys(&plan)?;
+
         let upload_res = upload_prekeys(
             auth_ws,
             kind,
@@ -269,6 +274,45 @@ impl PreKeyManager {
             one_time_kyber,
             last_resort_kyber,
         }))
+    }
+
+    /// Persists only the newly generated private prekey records (without advancing active/next
+    /// pointers yet) so that if the server accepts the upload before `commit_plan` completes,
+    /// incoming PreKeyMessages encrypted to those public keys can still be decrypted.
+    fn stage_plan_keys(&self, plan: &PreKeyRefreshPlan) -> Result<()> {
+        self.store.transaction(|conn| {
+            let prekeys = PreKeyDao::new(conn);
+            if let Some(list) = plan.one_time_ec.as_ref() {
+                for rec in list {
+                    let id = rec
+                        .id()
+                        .map_err(|e| still_store::StoreError::InvalidData(e.to_string()))?;
+                    prekeys.put_ec_pre_key(plan.account, id, rec)?;
+                }
+            }
+            if let Some(sp) = plan.signed.as_ref() {
+                let id = sp
+                    .id()
+                    .map_err(|e| still_store::StoreError::InvalidData(e.to_string()))?;
+                prekeys.put_signed_pre_key(plan.account, id, sp)?;
+            }
+            if let Some(list) = plan.one_time_kyber.as_ref() {
+                for rec in list {
+                    let id = rec
+                        .id()
+                        .map_err(|e| still_store::StoreError::InvalidData(e.to_string()))?;
+                    prekeys.put_kyber_pre_key(plan.account, id, rec, false)?;
+                }
+            }
+            if let Some(lr) = plan.last_resort_kyber.as_ref() {
+                let id = lr
+                    .id()
+                    .map_err(|e| still_store::StoreError::InvalidData(e.to_string()))?;
+                prekeys.put_kyber_pre_key(plan.account, id, lr, true)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Atomically persists an uploaded [`PreKeyRefreshPlan`] into the encrypted DB.

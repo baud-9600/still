@@ -209,8 +209,13 @@ pub async fn fetch_prekey_bundles(
         .await;
         match res {
             Ok(pair) => return Ok(pair),
-            Err(RequestError::Other(GetPreKeysFailure::Unauthorized)) => {
-                // Fall through to authenticated fetch below.
+            Err(
+                RequestError::Other(GetPreKeysFailure::Unauthorized)
+                | RequestError::Disconnected(_)
+                | RequestError::Timeout,
+            ) => {
+                // Fall through to authenticated fetch below if unauth access is rejected or
+                // the unauthenticated socket went stale.
             }
             Err(e) => return Err(map_prekey_request_error(e)),
         }

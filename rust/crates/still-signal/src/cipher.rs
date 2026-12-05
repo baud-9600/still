@@ -113,9 +113,26 @@ pub fn add_padding(body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Metadata extracted from an incoming envelope (including Sealed Sender USMC) whose inner
+/// decryption failed, enabling `SendQueue::request_resend` to archive the broken session and
+/// issue a valid `DecryptionErrorMessage`.
+#[derive(Debug, Clone)]
+pub struct UndecryptableEnvelope {
+    pub sender_service_id: ServiceId,
+    pub sender_device_id: DeviceId,
+    pub ciphertext_type: CiphertextMessageType,
+    pub ciphertext: Vec<u8>,
+    pub timestamp: u64,
+    pub group_id: Option<Vec<u8>>,
+}
+
 /// Returns true if a `SignalProtocolError` indicates a session/prekey mismatch where asking
 /// the sender to resend (via `DecryptionErrorMessage`) can recover the session.
 pub fn is_resendable_protocol_error(err: &SignalProtocolError) -> bool {
+    // Replayed last-resort Kyber prekey ("reused base key") must NOT archive the active session.
+    if matches!(err, SignalProtocolError::InvalidMessage(_, msg) if msg == "reused base key") {
+        return false;
+    }
     matches!(
         err,
         SignalProtocolError::InvalidPreKeyId
@@ -198,7 +215,19 @@ where
     match env_type {
         envelope::Type::DoubleRatchet => {
             let (sender, sender_device_id, remote_address) = envelope_source_address(envelope)?;
-            let msg = SignalMessage::try_from(raw_content)?;
+            let err_ts = envelope.client_timestamp.unwrap_or(server_timestamp);
+            let wrap_err = |source: SignalProtocolError| SignalError::Undecryptable {
+                source,
+                info: Box::new(UndecryptableEnvelope {
+                    sender_service_id: sender,
+                    sender_device_id,
+                    ciphertext_type: CiphertextMessageType::Whisper,
+                    ciphertext: raw_content.to_vec(),
+                    timestamp: err_ts,
+                    group_id: None,
+                }),
+            };
+            let msg = SignalMessage::try_from(raw_content).map_err(wrap_err)?;
             let mut id_store = store.clone();
             let padded = Zeroizing::new(
                 message_decrypt_signal(
@@ -209,7 +238,8 @@ where
                     &mut id_store,
                     &mut rng,
                 )
-                .await?,
+                .await
+                .map_err(wrap_err)?,
             );
             let content = Content::decode(strip_padding(&padded))?;
             Ok(Some(DecryptedEnvelope {
@@ -225,7 +255,19 @@ where
         }
         envelope::Type::PrekeyMessage => {
             let (sender, sender_device_id, remote_address) = envelope_source_address(envelope)?;
-            let msg = PreKeySignalMessage::try_from(raw_content)?;
+            let err_ts = envelope.client_timestamp.unwrap_or(server_timestamp);
+            let wrap_err = |source: SignalProtocolError| SignalError::Undecryptable {
+                source,
+                info: Box::new(UndecryptableEnvelope {
+                    sender_service_id: sender,
+                    sender_device_id,
+                    ciphertext_type: CiphertextMessageType::PreKey,
+                    ciphertext: raw_content.to_vec(),
+                    timestamp: err_ts,
+                    group_id: None,
+                }),
+            };
+            let msg = PreKeySignalMessage::try_from(raw_content).map_err(wrap_err)?;
             let mut id_store = store.clone();
             let mut pk_store = store.clone();
             let spk_store = store.clone();
@@ -241,7 +283,8 @@ where
                 &mut kyber_store,
                 &mut rng,
             )
-            .await?;
+            .await
+            .map_err(wrap_err)?;
             let padded = Zeroizing::new(decrypted.plaintext);
             let content = Content::decode(strip_padding(&padded))?;
             Ok(Some(DecryptedEnvelope {
@@ -305,6 +348,20 @@ where
             let remote_address = ProtocolAddress::new(sender_uuid, sender_device_id);
 
             let msg_type = usmc.msg_type()?;
+            let inner_bytes = usmc.contents()?;
+            let group_id = usmc.group_id()?.map(ToOwned::to_owned);
+            let err_ts = envelope.client_timestamp.unwrap_or(server_timestamp);
+            let wrap_err = |source: SignalProtocolError| SignalError::Undecryptable {
+                source,
+                info: Box::new(UndecryptableEnvelope {
+                    sender_service_id,
+                    sender_device_id,
+                    ciphertext_type: msg_type,
+                    ciphertext: inner_bytes.to_vec(),
+                    timestamp: err_ts,
+                    group_id: group_id.clone(),
+                }),
+            };
             let mut id_store = store.clone();
             let mut pk_store = store.clone();
             let spk_store = store.clone();
@@ -312,7 +369,7 @@ where
 
             let content = match msg_type {
                 CiphertextMessageType::Whisper => {
-                    let msg = SignalMessage::try_from(usmc.contents()?)?;
+                    let msg = SignalMessage::try_from(inner_bytes).map_err(wrap_err)?;
                     let padded = Zeroizing::new(
                         message_decrypt_signal(
                             &msg,
@@ -322,12 +379,13 @@ where
                             &mut id_store,
                             &mut rng,
                         )
-                        .await?,
+                        .await
+                        .map_err(wrap_err)?,
                     );
                     Content::decode(strip_padding(&padded))?
                 }
                 CiphertextMessageType::PreKey => {
-                    let msg = PreKeySignalMessage::try_from(usmc.contents()?)?;
+                    let msg = PreKeySignalMessage::try_from(inner_bytes).map_err(wrap_err)?;
                     let decrypted = message_decrypt_prekey(
                         &msg,
                         &remote_address,
@@ -339,17 +397,21 @@ where
                         &mut kyber_store,
                         &mut rng,
                     )
-                    .await?;
+                    .await
+                    .map_err(wrap_err)?;
                     let padded = Zeroizing::new(decrypted.plaintext);
                     Content::decode(strip_padding(&padded))?
                 }
                 CiphertextMessageType::SenderKey => {
-                    let padded =
-                        Zeroizing::new(group_decrypt(usmc.contents()?, store, &remote_address).await?);
+                    let padded = Zeroizing::new(
+                        group_decrypt(inner_bytes, store, &remote_address)
+                            .await
+                            .map_err(wrap_err)?,
+                    );
                     Content::decode(strip_padding(&padded))?
                 }
                 CiphertextMessageType::Plaintext => {
-                    let pt = PlaintextContent::try_from(usmc.contents()?)?;
+                    let pt = PlaintextContent::try_from(inner_bytes)?;
                     Content::decode(strip_padding(pt.body()))?
                 }
             };
@@ -398,5 +460,22 @@ mod tests {
             assert_eq!((padded.len() + 1) % PADDING_BLOCK_SIZE, 0);
             assert_eq!(strip_padding(&padded), body.as_slice());
         }
+    }
+
+    #[test]
+    fn resendable_error_classification_excludes_reused_base_key() {
+        assert!(!is_resendable_protocol_error(&SignalProtocolError::InvalidState(
+            "process_prekey",
+            "reused base key".into(),
+        )));
+        assert!(!is_resendable_protocol_error(
+            &SignalProtocolError::DuplicatedMessage(1, 2)
+        ));
+        assert!(is_resendable_protocol_error(
+            &SignalProtocolError::InvalidMessage(
+                CiphertextMessageType::Whisper,
+                "bad mac".into(),
+            )
+        ));
     }
 }

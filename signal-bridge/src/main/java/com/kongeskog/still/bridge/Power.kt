@@ -7,24 +7,30 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import com.kongeskog.still.bridge.rust.FfiPlatformPower
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Keeps Still working while the phone sleeps: a partial wake lock for short bursts of
- * crypto/network work, and an [AlarmManager]-backed sleeper whose waits finish on time
- * even in Android Doze. Bridged directly into `still-core` via [FfiPlatformPower].
+ * Keeps Still working while the phone sleeps: a reference-counted partial wake lock for
+ * short bursts of crypto/network work, and a cancellable [AlarmManager]-backed sleeper
+ * whose waits finish on time even in Android Doze. Bridged into `still-core` via [FfiPlatformPower].
  */
 internal class Power(private val context: Context) : FfiPlatformPower {
     private val manager = context.getSystemService(PowerManager::class.java)
     private val alarms = context.getSystemService(AlarmManager::class.java)
     private val lock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "still:work").apply {
+        setReferenceCounted(true)
+    }
+    private val alarmLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "still:alarm").apply {
         setReferenceCounted(false)
     }
 
     private val monitor = Object()
+    private val sleepGeneration = AtomicLong(0)
     private val action = "${context.packageName}.KEEP_ALIVE"
     private val alarmIntent = PendingIntent.getBroadcast(
         context, 0, Intent(action).setPackage(context.packageName),
@@ -32,23 +38,33 @@ internal class Power(private val context: Context) : FfiPlatformPower {
     )
 
     init {
-        context.registerReceiver(
-            object : BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent) {
-                    // Long enough for the sleeper to wake and take its own hold.
-                    hold(5_000)
-                    synchronized(monitor) { monitor.notifyAll() }
-                }
-            },
-            IntentFilter(action),
-        )
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                // Brief dedicated hold so the sleeper wakes and acquires its own lock cleanly.
+                alarmLock.acquire(5_000)
+                synchronized(monitor) { monitor.notifyAll() }
+            }
+        }
+        val filter = IntentFilter(action)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            context.registerReceiver(receiver, filter)
+        }
     }
 
     override fun isInteractive(): Boolean = manager.isInteractive
 
-    /** Keeps the CPU on for at most [millis]; the timeout is the safety net if [release] is missed. */
+    /** Keeps the CPU on for at most [millis]; matched by [release]. */
     fun hold(millis: Long) = lock.acquire(millis)
-    fun release() { if (lock.isHeld) lock.release() }
+    fun release() {
+        try {
+            if (lock.isHeld) lock.release()
+        } catch (_: RuntimeException) {
+            // Timeout already released this hold.
+        }
+    }
 
     override fun holdWakelock(millis: Long) = hold(millis)
     override fun releaseWakelock() = release()
@@ -66,6 +82,7 @@ internal class Power(private val context: Context) : FfiPlatformPower {
      */
     override fun sleepAwake(millis: Long) {
         if (millis <= 0) return
+        val gen = sleepGeneration.get()
         val target = SystemClock.elapsedRealtime() + millis
         try {
             if (alarms.canScheduleExactAlarms()) {
@@ -77,11 +94,22 @@ internal class Power(private val context: Context) : FfiPlatformPower {
             alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, target, alarmIntent)
         }
         synchronized(monitor) {
-            while (true) {
+            while (sleepGeneration.get() == gen) {
                 val left = target - SystemClock.elapsedRealtime()
                 if (left <= 0) break
-                monitor.wait(left)
+                try {
+                    monitor.wait(left)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
             }
         }
+    }
+
+    override fun cancelSleep() {
+        sleepGeneration.incrementAndGet()
+        alarms.cancel(alarmIntent)
+        synchronized(monitor) { monitor.notifyAll() }
     }
 }

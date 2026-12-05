@@ -25,6 +25,11 @@ use zeroize::Zeroizing;
 pub enum SignalError {
     #[error("libsignal protocol error: {0}")]
     Protocol(#[from] libsignal_protocol::SignalProtocolError),
+    #[error("undecryptable envelope: {source}")]
+    Undecryptable {
+        source: libsignal_protocol::SignalProtocolError,
+        info: Box<cipher::UndecryptableEnvelope>,
+    },
     #[error("curve error: {0}")]
     Curve(#[from] libsignal_core::curve::CurveError),
     #[error("protobuf decode error: {0}")]

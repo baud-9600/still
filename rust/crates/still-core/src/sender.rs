@@ -18,16 +18,15 @@ use libsignal_protocol::{
 };
 use prost::Message as _;
 use still_signal::SignalError;
-use still_signal::cipher::{add_padding, parse_aci};
+use still_signal::cipher::{UndecryptableEnvelope, add_padding, parse_aci};
 use still_signal::keys::{fetch_prekey_bundles, fetch_sender_certificate_privacy};
 use still_signal::messages::{
     SendApiOutcome, derive_unidentified_access_key, sealed_outbound, send_sealed_message,
     send_sync_message, send_unsealed_message,
 };
 use still_signal::proto::signalservice::{
-    CallMessage, Content, DataMessage, EditMessage, Envelope, GroupContextV2, ReceiptMessage,
-    SyncMessage, TypingMessage, content, data_message, envelope, receipt_message, sync_message,
-    typing_message,
+    CallMessage, Content, DataMessage, EditMessage, GroupContextV2, ReceiptMessage, SyncMessage,
+    TypingMessage, content, data_message, receipt_message, sync_message, typing_message,
 };
 use still_store::account::{AccountDao, keys};
 use still_store::chats::{
@@ -40,7 +39,7 @@ use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 
 use crate::Result;
 use crate::attachments::AttachmentManager;
-use crate::platform::PlatformPower;
+use crate::platform::{PlatformPower, WakeLockGuard};
 
 const GIVE_UP_AFTER_MS: i64 = 24 * 3600 * 1000;
 const FLAG_TIMER_UPDATE: u32 = 2;
@@ -134,9 +133,10 @@ impl SendQueue {
         }
 
         for row in pending {
-            self.power.hold_wakelock(SEND_WAKELOCK_MS);
-            let outcome = self.send_message_row(auth_ws, unauth_ws, &row).await;
-            self.power.release_wakelock();
+            let outcome = {
+                let _wl = WakeLockGuard::acquire(self.power.as_ref(), SEND_WAKELOCK_MS);
+                self.send_message_row(auth_ws, unauth_ws, &row).await
+            };
 
             log::info!("Send queue: outcome={outcome:?}");
             match outcome {
@@ -339,8 +339,13 @@ impl SendQueue {
         edit_of: Option<u64>,
         former_members: &[String],
     ) -> SendAttempt {
-        if revision < 0 || master_key.len() != 32 {
+        if master_key.len() != 32 {
+            log::warn!("Group send failed: invalid group master key length");
             return SendAttempt::Failed;
+        }
+        if revision < 0 {
+            log::info!("Group send deferred: group state not yet fetched");
+            return SendAttempt::RetryLater;
         }
         let self_str = self.self_aci.service_id_string();
         let mut members = self
@@ -519,24 +524,27 @@ impl SendQueue {
     }
 
     /// Sends a delete-for-everyone command for one of our own messages.
+    /// Returns `Ok(true)` only when Signal accepted the remote delete.
     pub async fn delete_for_everyone(
         &self,
         auth_ws: &ChatConnection,
         unauth_ws: Option<&ChatConnection>,
         thread: &ThreadRow,
         target_sent_at: i64,
-    ) -> Result<()> {
-        let mut dm = self.base_data_message(now_millis() as u64, 0)?;
+    ) -> Result<bool> {
+        let mut dm =
+            self.base_data_message(now_millis() as u64, thread.expire_timer.max(0) as u32)?;
         dm.delete = Some(data_message::Delete {
             target_sent_timestamp: Some(target_sent_at as u64),
         });
-        let _ = self
+        let outcome = self
             .deliver(auth_ws, unauth_ws, thread, dm, None, None, &[])
             .await;
-        Ok(())
+        Ok(outcome == SendAttempt::Sent)
     }
 
     /// Sends an edit for one of our own messages.
+    /// Returns `Ok(true)` only when Signal accepted the edit.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_edit(
         &self,
@@ -547,10 +555,10 @@ impl SendQueue {
         expires_in: i32,
         new_body: &str,
         edited_at_ms: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut dm = self.base_data_message(edited_at_ms as u64, expires_in.max(0) as u32)?;
         dm.body = Some(new_body.to_owned());
-        let _ = self
+        let outcome = self
             .deliver(
                 auth_ws,
                 unauth_ws,
@@ -561,7 +569,7 @@ impl SendQueue {
                 &[],
             )
             .await;
-        Ok(())
+        Ok(outcome == SendAttempt::Sent)
     }
 
     /// Updates a 1:1 thread's disappearing-message timer and notifies the peer.
@@ -869,7 +877,7 @@ impl SendQueue {
             aci,
             now_millis() as u64,
             &content,
-            true,
+            false,
             urgent,
         )
         .await
@@ -877,31 +885,21 @@ impl SendQueue {
     }
 
     /// Archives a broken session and sends a `PlaintextContent(DecryptionErrorMessage)` retry receipt
-    /// asking the sender to resend an undecryptable envelope.
+    /// asking the sender to resend an undecryptable envelope (works for both Sealed Sender and
+    /// unsealed envelopes).
     pub async fn request_resend(
         &self,
         auth_ws: &ChatConnection,
-        raw_envelope: &[u8],
+        info: &UndecryptableEnvelope,
     ) {
-        let Ok(env) = Envelope::decode(raw_envelope) else {
+        let ServiceId::Aci(sender_aci) = info.sender_service_id else {
             return;
         };
-        let Some(sender_aci) = parse_aci(
-            env.source_service_id.as_deref(),
-            env.source_service_id_binary.as_deref(),
-        ) else {
-            return;
-        };
-        let Some(raw_dev) = env.source_device_id else {
-            return;
-        };
-        let Ok(dev_u8) = u8::try_from(raw_dev) else {
-            return;
-        };
-        let Ok(sender_device) = DeviceId::new(dev_u8) else {
-            return;
-        };
+        let sender_device = info.sender_device_id;
         if sender_aci == self.self_aci && sender_device == self.self_device_id {
+            return;
+        }
+        if info.ciphertext_type == CiphertextMessageType::Plaintext {
             return;
         }
         let sender_str = sender_aci.service_id_string();
@@ -921,33 +919,28 @@ impl SendQueue {
 
         let addr = ProtocolAddress::new(sender_str.clone(), sender_device);
         let proto_store = self.store.protocol_store(AccountKind::Aci);
-        let _ = proto_store.archive_session(&addr);
+        let reg_id = {
+            let Ok(_guard) = self.store.session_lock() else {
+                return;
+            };
+            let _ = proto_store.archive_session(&addr);
+            proto_store
+                .load_session_record(&addr)
+                .ok()
+                .flatten()
+                .and_then(|s| s.remote_registration_id().ok())
+                .unwrap_or(0)
+        };
 
-        let Some(raw_ct) = env.content.as_deref() else {
-            return;
-        };
-        let ct_type = match env.r#type() {
-            envelope::Type::PrekeyMessage => CiphertextMessageType::PreKey,
-            envelope::Type::UnidentifiedSender => CiphertextMessageType::SenderKey,
-            envelope::Type::PlaintextContent => CiphertextMessageType::Plaintext,
-            _ => CiphertextMessageType::Whisper,
-        };
-        let ts = env.client_timestamp.or(env.server_timestamp).unwrap_or(0);
         let Ok(dem) = DecryptionErrorMessage::for_original(
-            raw_ct,
-            ct_type,
-            Timestamp::from_epoch_millis(ts),
-            raw_dev,
+            &info.ciphertext,
+            info.ciphertext_type,
+            Timestamp::from_epoch_millis(info.timestamp),
+            u32::from(sender_device),
         ) else {
             return;
         };
         let pt = PlaintextContent::from(dem);
-        let reg_id = proto_store
-            .load_session_record(&addr)
-            .ok()
-            .flatten()
-            .and_then(|s| s.remote_registration_id().ok())
-            .unwrap_or(0);
         let msg = SingleOutboundUnsealedMessage {
             device_id: sender_device,
             registration_id: reg_id,
@@ -993,6 +986,7 @@ impl SendQueue {
         let proto_store = self.store.protocol_store(AccountKind::Aci);
 
         if let Some(ratchet_key) = dem.ratchet_key()
+            && let Ok(_guard) = self.store.session_lock()
             && let Ok(Some(rec)) = proto_store.load_session_record(&addr)
             && rec.current_ratchet_key_matches(ratchet_key).unwrap_or(false)
         {
@@ -1018,31 +1012,42 @@ impl SendQueue {
         log::info!("Answered resend request: {res:?}");
     }
 
-    /// Re-queues a failed message, accepting any pending safety number change for its recipient.
+    /// Re-queues a failed message, accepting any pending safety number change for its recipient
+    /// (or group members if `thread_id` is a group conversation).
     pub fn approve_identity_and_retry(&self, message_id: i64, thread_id: i64) -> Result<()> {
-        let pending_key = self.store.with_conn(|conn| {
+        let pending_keys = self.store.with_conn(|conn| {
             let dao = ChatDao::new(conn);
-            let aci = dao
-                .thread(thread_id)?
-                .and_then(|t| t.recipient_id)
-                .and_then(|rid| dao.recipient(rid).ok().flatten())
-                .and_then(|r| r.aci);
-            if let Some(aci) = aci {
-                let k = format!("{}{}", keys::PENDING_IDENTITY_PREFIX, aci);
-                let bytes = AccountDao::new(conn).get_bytes(&k)?;
-                return Ok(bytes.map(|b| (aci, k, b)));
+            let acct = AccountDao::new(conn);
+            let mut acis = Vec::new();
+            if let Some(thread) = dao.thread(thread_id)? {
+                if let Some(rid) = thread.recipient_id {
+                    if let Some(aci) = dao.recipient(rid)?.and_then(|r| r.aci) {
+                        acis.push(aci);
+                    }
+                } else {
+                    acis.extend(dao.member_acis(thread_id)?);
+                }
             }
-            Ok(None)
+            let mut out = Vec::new();
+            for aci in acis {
+                let k = format!("{}{}", keys::PENDING_IDENTITY_PREFIX, aci);
+                if let Some(bytes) = acct.get_bytes(&k)? {
+                    out.push((aci, k, bytes));
+                }
+            }
+            Ok(out)
         })?;
 
-        if let Some((aci, kv_key, key_bytes)) = pending_key {
-            if let Ok(identity) = IdentityKey::decode(&key_bytes) {
+        if !pending_keys.is_empty() {
+            let _session_guard = self.store.session_lock()?;
+            let proto = self.store.protocol_store(AccountKind::Aci);
+            for (aci, kv_key, key_bytes) in pending_keys {
+                if let Ok(identity) = IdentityKey::decode(&key_bytes) {
+                    proto.force_save_identity(&aci, &identity)?;
+                }
                 self.store
-                    .protocol_store(AccountKind::Aci)
-                    .force_save_identity(&aci, &identity)?;
+                    .with_conn(|conn| AccountDao::new(conn).remove(&kv_key))?;
             }
-            self.store
-                .with_conn(|conn| AccountDao::new(conn).remove(&kv_key))?;
         }
 
         self.store
@@ -1218,12 +1223,21 @@ impl SendQueue {
                     }
                     continue;
                 }
+                SendApiOutcome::Disconnected => {
+                    if try_sealed.is_some() {
+                        log::info!("Unauthenticated socket disconnected; falling back to unsealed");
+                        try_sealed = None;
+                        continue;
+                    }
+                    log::warn!("1:1 send deferred: authenticated socket disconnected");
+                    return SendAttempt::RetryLater;
+                }
                 SendApiOutcome::RateLimited(d) => {
                     self.record_rate_limit(d);
                     return SendAttempt::RetryLater;
                 }
-                SendApiOutcome::RetryableNetwork(reason) => {
-                    log::warn!("1:1 send retryable network error: {reason}");
+                SendApiOutcome::RetryableNetwork(_) => {
+                    log::warn!("1:1 send deferred: retryable network error");
                     return SendAttempt::RetryLater;
                 }
                 SendApiOutcome::NotFound => {
@@ -1356,8 +1370,12 @@ impl SendQueue {
                     self.record_rate_limit(d);
                     return SendAttempt::RetryLater;
                 }
-                SendApiOutcome::RetryableNetwork(reason) => {
-                    log::warn!("Sync message retryable network error: {reason}");
+                SendApiOutcome::Disconnected => {
+                    log::warn!("Sync message deferred: socket disconnected");
+                    return SendAttempt::RetryLater;
+                }
+                SendApiOutcome::RetryableNetwork(_) => {
+                    log::warn!("Sync message deferred: retryable network error");
                     return SendAttempt::RetryLater;
                 }
                 SendApiOutcome::NotFound | SendApiOutcome::SealedUnauthorized => {
@@ -1439,11 +1457,11 @@ impl SendQueue {
                         SessionSetupError::Fatal
                     }
                     SignalError::Protocol(ref pe) => {
-                        log::warn!("Prekey fetch protocol error: {pe}");
+                        log::warn!("Prekey fetch protocol error: {}", protocol_err_kind(pe));
                         SessionSetupError::Fatal
                     }
-                    other => {
-                        log::warn!("Prekey fetch failed: {other}");
+                    _ => {
+                        log::warn!("Prekey fetch failed");
                         SessionSetupError::Fatal
                     }
                 })?;
@@ -1454,6 +1472,10 @@ impl SendQueue {
         let mut rng = rand::rng();
         let mut device_ids = Vec::with_capacity(bundles.len());
 
+        let _session_guard = self
+            .store
+            .session_lock()
+            .map_err(|_| SessionSetupError::Fatal)?;
         for bundle in bundles {
             let Ok(dev_id) = bundle.device_id() else {
                 continue;
@@ -1479,8 +1501,8 @@ impl SendQueue {
                     }
                     return Err(SessionSetupError::Fatal);
                 }
-                Err(e) => {
-                    log::warn!("process_prekey_bundle failed: {e}");
+                Err(ref e) => {
+                    log::warn!("process_prekey_bundle failed: {}", protocol_err_kind(e));
                     return Err(SessionSetupError::Fatal);
                 }
             }
@@ -1498,19 +1520,33 @@ impl SendQueue {
     ) -> std::result::Result<(), SessionSetupError> {
         let proto_store = self.store.protocol_store(AccountKind::Aci);
         let name = target.service_id_string();
-        for &extra in &mismatch.extra_devices {
-            let _ = proto_store.delete_session(&ProtocolAddress::new(name.clone(), extra));
+        if !mismatch.extra_devices.is_empty() {
+            let _session_guard = self
+                .store
+                .session_lock()
+                .map_err(|_| SessionSetupError::Fatal)?;
+            for &extra in &mismatch.extra_devices {
+                let _ = proto_store.delete_session(&ProtocolAddress::new(name.clone(), extra));
+            }
         }
         for &stale in &mismatch.stale_devices {
             let addr = ProtocolAddress::new(name.clone(), stale);
-            let _ = proto_store.archive_session(&addr);
+            {
+                let _session_guard = self
+                    .store
+                    .session_lock()
+                    .map_err(|_| SessionSetupError::Fatal)?;
+                let _ = proto_store.archive_session(&addr);
+            }
             match self
                 .establish_sessions(auth_ws, unauth_ws, target, Some(stale), access_key)
                 .await
             {
                 Ok(_) => {}
                 Err(SessionSetupError::NotFound) => {
-                    let _ = proto_store.delete_session(&addr);
+                    if let Ok(_guard) = self.store.session_lock() {
+                        let _ = proto_store.delete_session(&addr);
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -1523,7 +1559,9 @@ impl SendQueue {
             {
                 Ok(_) => {}
                 Err(SessionSetupError::NotFound) => {
-                    let _ = proto_store.delete_session(&addr);
+                    if let Ok(_guard) = self.store.session_lock() {
+                        let _ = proto_store.delete_session(&addr);
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -1541,6 +1579,10 @@ impl SendQueue {
         Vec<libsignal_net_chat::api::messages::SingleOutboundSealedSenderMessage<'static>>,
         SessionSetupError,
     > {
+        let _session_guard = self
+            .store
+            .session_lock()
+            .map_err(|_| SessionSetupError::Fatal)?;
         let mut sess_store = self.store.protocol_store(AccountKind::Aci);
         let mut id_store = self.store.protocol_store(AccountKind::Aci);
         let mut rng = rand::rng();
@@ -1548,11 +1590,17 @@ impl SendQueue {
 
         for &dev_id in devices {
             let dest = ProtocolAddress::new(target_str.to_owned(), dev_id);
-            let reg_id = futures::executor::block_on(sess_store.load_session(&dest))
+            let session_rec = futures::executor::block_on(sess_store.load_session(&dest))
                 .ok()
-                .flatten()
+                .flatten();
+            let reg_id = session_rec
+                .as_ref()
                 .and_then(|s| s.remote_registration_id().ok())
                 .unwrap_or(0);
+            let remote_id_key = session_rec
+                .as_ref()
+                .and_then(|s| s.remote_identity_key_bytes().ok().flatten())
+                .and_then(|b| IdentityKey::decode(&b).ok());
             let ct = futures::executor::block_on(sealed_sender_encrypt(
                 &dest,
                 cert,
@@ -1568,8 +1616,17 @@ impl SendQueue {
                     let _ = sess_store.delete_session(&dest);
                     SessionSetupError::SessionMissing
                 }
-                other => {
-                    log::warn!("Sealed encrypt error: {other}");
+                SignalProtocolError::UntrustedIdentity(_) => {
+                    log::info!("Sealed encrypt held back: untrusted identity");
+                    if let Some(key) = remote_id_key {
+                        SessionSetupError::UntrustedIdentity(key)
+                    } else {
+                        let _ = sess_store.delete_session(&dest);
+                        SessionSetupError::SessionMissing
+                    }
+                }
+                ref other => {
+                    log::warn!("Sealed encrypt error: {}", protocol_err_kind(other));
                     SessionSetupError::Fatal
                 }
             })?;
@@ -1587,6 +1644,10 @@ impl SendQueue {
         Vec<SingleOutboundUnsealedMessage<libsignal_protocol::CiphertextMessage>>,
         SessionSetupError,
     > {
+        let _session_guard = self
+            .store
+            .session_lock()
+            .map_err(|_| SessionSetupError::Fatal)?;
         let local_addr = ProtocolAddress::new(self.self_aci.service_id_string(), self.self_device_id);
         let mut sess_store = self.store.protocol_store(AccountKind::Aci);
         let mut id_store = self.store.protocol_store(AccountKind::Aci);
@@ -1595,11 +1656,17 @@ impl SendQueue {
 
         for &dev_id in devices {
             let dest = ProtocolAddress::new(target_str.to_owned(), dev_id);
-            let reg_id = futures::executor::block_on(sess_store.load_session(&dest))
+            let session_rec = futures::executor::block_on(sess_store.load_session(&dest))
                 .ok()
-                .flatten()
+                .flatten();
+            let reg_id = session_rec
+                .as_ref()
                 .and_then(|s| s.remote_registration_id().ok())
                 .unwrap_or(0);
+            let remote_id_key = session_rec
+                .as_ref()
+                .and_then(|s| s.remote_identity_key_bytes().ok().flatten())
+                .and_then(|b| IdentityKey::decode(&b).ok());
             let ct = futures::executor::block_on(message_encrypt(
                 padded,
                 &dest,
@@ -1615,8 +1682,17 @@ impl SendQueue {
                     let _ = sess_store.delete_session(&dest);
                     SessionSetupError::SessionMissing
                 }
-                other => {
-                    log::warn!("Unsealed encrypt error: {other}");
+                SignalProtocolError::UntrustedIdentity(_) => {
+                    log::info!("Unsealed encrypt held back: untrusted identity");
+                    if let Some(key) = remote_id_key {
+                        SessionSetupError::UntrustedIdentity(key)
+                    } else {
+                        let _ = sess_store.delete_session(&dest);
+                        SessionSetupError::SessionMissing
+                    }
+                }
+                ref other => {
+                    log::warn!("Unsealed encrypt error: {}", protocol_err_kind(other));
                     SessionSetupError::Fatal
                 }
             })?;
@@ -1678,6 +1754,25 @@ fn setup_err_kind(err: &SessionSetupError) -> &'static str {
         SessionSetupError::NotFound => "not_found",
         SessionSetupError::SessionMissing => "session_missing",
         SessionSetupError::Fatal => "fatal",
+    }
+}
+
+/// Maps `SignalProtocolError` to a privacy-safe category label without any `ProtocolAddress` / ACI.
+fn protocol_err_kind(err: &SignalProtocolError) -> &'static str {
+    match err {
+        SignalProtocolError::UntrustedIdentity(_) => "untrusted_identity",
+        SignalProtocolError::SessionNotFound(_) => "session_not_found",
+        SignalProtocolError::InvalidSessionStructure(_) => "invalid_session_structure",
+        SignalProtocolError::InvalidKeyAgreement => "invalid_key_agreement",
+        SignalProtocolError::SignatureValidationFailed => "signature_validation_failed",
+        SignalProtocolError::InvalidPreKeyId => "invalid_prekey_id",
+        SignalProtocolError::InvalidSignedPreKeyId => "invalid_signed_prekey_id",
+        SignalProtocolError::InvalidKyberPreKeyId => "invalid_kyber_prekey_id",
+        SignalProtocolError::InvalidMessage(_, _) => "invalid_message",
+        SignalProtocolError::DuplicatedMessage(_, _) => "duplicated_message",
+        SignalProtocolError::InvalidRegistrationId(_, _) => "invalid_registration_id",
+        SignalProtocolError::InvalidState(_, _) => "invalid_state",
+        _ => "protocol_error",
     }
 }
 
