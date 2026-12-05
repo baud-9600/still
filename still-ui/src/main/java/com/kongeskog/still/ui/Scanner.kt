@@ -33,8 +33,10 @@ import android.graphics.Paint
 import android.util.Size
 import android.view.HapticFeedbackConstants
 import android.view.View
+import androidx.camera.camera2.Camera2Config
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraXConfig
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -133,7 +135,19 @@ fun QrScanner(
         previewView.previewStreamState.observe(lifecycleOwner, watch)
         onDispose { previewView.previewStreamState.removeObserver(watch) }
     }
-    val cameraProviderFuture = remember { ProcessCameraProvider.getInstance(context) }
+    val cameraProviderFuture = remember {
+        // The Kompakt advertises android.hardware.camera.front despite having only a rear camera;
+        // limiting CameraX to DEFAULT_BACK_CAMERA avoids a 6-second CameraValidator retry loop.
+        @Suppress("UnsafeOptInUsageError")
+        runCatching {
+            ProcessCameraProvider.configureInstance(
+                CameraXConfig.Builder.fromConfig(Camera2Config.defaultConfig())
+                    .setAvailableCamerasLimiter(CameraSelector.DEFAULT_BACK_CAMERA)
+                    .build(),
+            )
+        }
+        ProcessCameraProvider.getInstance(context)
+    }
 
     LaunchedEffect(resumeTick) {
         if (resumeTick == 0) return@LaunchedEffect
@@ -159,7 +173,12 @@ fun QrScanner(
                     if (lifecycleOwner.lifecycle.currentState == Lifecycle.State.DESTROYED || executor.isShutdown) {
                         return@addListener
                     }
-                    val cameraProvider = cameraProviderFuture.get()
+                    val cameraProvider = try {
+                        cameraProviderFuture.get()
+                    } catch (_: Exception) {
+                        unavailable()
+                        return@addListener
+                    }
 
                     // Enough pixels to read a dense code at arm's length, few enough that the
                     // phone reads several frames a second.
