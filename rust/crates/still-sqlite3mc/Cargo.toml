@@ -1,0 +1,9 @@
+[package]
+name = "still-sqlite3mc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+sqlite3mc-src.workspace = true

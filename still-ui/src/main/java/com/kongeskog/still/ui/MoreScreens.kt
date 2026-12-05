@@ -1,9 +1,6 @@
 package com.kongeskog.still.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -24,10 +21,6 @@ import androidx.compose.ui.unit.dp
 import com.mudita.mmd.components.text.TextMMD
 import com.mudita.mmd.components.text_field.TextFieldMMD
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import com.mudita.mmd.components.divider.HorizontalDividerMMD
 import com.mudita.mmd.components.lazy.LazyColumnMMD
 
 data class ContactItem(val id: Long, val name: String, val number: String?)
@@ -275,7 +268,8 @@ fun SettingsScreen(page: SettingsPage, state: SettingsUi, actions: SettingsActio
                     ListRow(stringResource(R.string.this_device), state.device)
                     ListRow(stringResource(R.string.connection), state.connection)
                     if (state.isMain) {
-                        NavRow(stringResource(R.string.linked_devices), stringResource(R.string.devices_other, state.devices?.size ?: 0)) { onOpen(SettingsPage.Devices) }
+                        val count = state.devices?.let { stringResource(R.string.devices_other, it.size) }
+                        NavRow(stringResource(R.string.linked_devices), count) { onOpen(SettingsPage.Devices) }
                     }
                     if (!state.isMain) {
                         NavRow(stringResource(R.string.transfer_history), onClick = actions::transferHistory)
@@ -283,7 +277,10 @@ fun SettingsScreen(page: SettingsPage, state: SettingsUi, actions: SettingsActio
                     }
                 }
                 SettingsPage.Devices -> {
-                    NavRow(if (state.deviceBusy) stringResource(R.string.linking) else stringResource(R.string.link_a_new_device)) { actions.scanDevice() }
+                    var confirmingRemoveId by remember(state.devices) { mutableStateOf<Int?>(null) }
+                    NavRow(if (state.deviceBusy) stringResource(R.string.linking) else stringResource(R.string.link_a_new_device)) {
+                        if (!state.deviceBusy) actions.scanDevice()
+                    }
                     NavRow(stringResource(R.string.refresh)) { actions.refreshDevices() }
                     state.deviceStatus?.let { ListRow(stringResource(R.string.last_result), it) }
                     val devices = state.devices
@@ -291,8 +288,19 @@ fun SettingsScreen(page: SettingsPage, state: SettingsUi, actions: SettingsActio
                         devices == null -> ListRow(stringResource(R.string.devices), stringResource(R.string.could_not_be_read))
                         devices.isEmpty() -> ListRow(stringResource(R.string.devices), stringResource(R.string.none))
                         else -> devices.forEach { d ->
-                            ListRow(d.name.ifBlank { stringResource(R.string.unnamed_device) }, stringResource(R.string.last_active, d.lastSeen))
-                            NavRow(stringResource(R.string.remove_device, d.name.ifBlank { stringResource(R.string.unnamed_device) })) { actions.removeDevice(d.id) }
+                            val label = d.name.ifBlank { stringResource(R.string.unnamed_device) }
+                            ListRow(label, stringResource(R.string.last_active, d.lastSeen))
+                            val removing = confirmingRemoveId == d.id
+                            ListRow(if (removing) stringResource(R.string.tap_again_to_remove) else stringResource(R.string.remove_device, label)) {
+                                if (!state.deviceBusy) {
+                                    if (removing) {
+                                        confirmingRemoveId = null
+                                        actions.removeDevice(d.id)
+                                    } else {
+                                        confirmingRemoveId = d.id
+                                    }
+                                }
+                            }
                         }
                     }
                 }

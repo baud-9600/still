@@ -8,9 +8,9 @@ Still is **unofficial**. It is not made, endorsed or supported by Signal or by M
 
 ## Read this first
 
-- Signal has no supported way for other apps to connect. Still relies on the open-source
-  libraries behind [signal-cli](https://github.com/AsamK/signal-cli) and can stop working
-  whenever Signal changes its service. Expect to update it every month or two.
+- Signal has no supported way for other apps to connect. Still builds directly on Signal's
+  open-source Rust [libsignal](https://github.com/signalapp/libsignal) libraries and can stop
+  working whenever Signal changes its service. Expect to update it every month or two.
 - This is early software, used daily by one person. Parts of it have had little or no
   testing. Don't make it your only way to reach someone who matters until you have tried it
   alongside the official app.
@@ -38,6 +38,7 @@ Taken on an emulator with made-up conversations, in greyscale as the Kompakt sho
 - Notifications, typing indicators, read receipts
 - Mute, pin, archive, block, safety numbers, search
 - Message history transferred from the official app when you link
+- Link and remove secondary devices (such as Signal Desktop) when Still is your main device
 
 It looks and behaves like Mudita's own Messages app: white screen, no animation, plain rows.
 
@@ -45,7 +46,6 @@ It looks and behaves like Mudita's own Messages app: white screen, no animation,
 
 - Video calls, group calls, stories, payments
 - Media in transferred history (old photos show as the word "Photo")
-- Link Signal Desktop or another device to Still
 - Edit your profile name or photo
 - Keep Signal's encrypted cloud copy of your contacts and settings up to date
 - Run on anything but the Kompakt. It may work on other Android 12+ phones, but nothing else
@@ -53,25 +53,37 @@ It looks and behaves like Mudita's own Messages app: white screen, no animation,
 
 ## Building
 
-You need JDK 17, the Android SDK (platform 35, build-tools 34, NDK 27.1) and Gradle 8.10.
+You need Rust (with the `aarch64-linux-android` target, plus `x86_64-linux-android` for the
+emulator), `boltffi`, JDK 17, the Android SDK (platform 35, build-tools 34, NDK 27.1), and
+Gradle 8.10.
 
 ```
+(cd rust/crates/still-ffi && boltffi pack android --release)
 gradle assembleRelease
 adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
 `local.properties` must point at your SDK (`sdk.dir=...`). Without a `release.keystore` the
 build is signed with the debug key, which is fine for personal use. If you later switch
-keys, Android will refuse to install over the old build, and uninstalling deletes Still's
-copy of your account.
+keys without an APK Signature Scheme v3 rotation lineage, Android will refuse to install
+over the old build, and uninstalling deletes Still's copy of your account.
 
+For signed release APKs (including optional v3 signing key rotation via `still.signing.lineage`
+in `local.properties`), run `./tools/release-apk.sh`, which writes a verified
+`dist/still-<version>.apk`.
+
+`gradle assemblePreview` builds an R8-minified side-by-side `…still.rust` app, and
 `gradle assembleDebug -Pemulator` builds a separate `…still.debug` app that includes
 `DemoActivity`: every screen with made-up data, for working on layout without an account.
 
 ## Setting up
 
 Install the APK from the [releases page](https://github.com/kongeskog/still/releases) the way
-you sideload any other app on the Kompakt.
+you sideload any other app on the Kompakt. If you are updating from `0.1.x`, install the new
+APK directly over the existing app without uninstalling: Still migrates your conversations,
+keys, and attachments to encrypted storage on first launch and only deletes the old plaintext
+database once it has authenticated with Signal. Downgrading back to `0.1.x` after migration
+is not supported.
 
 Still starts as a **linked device**, next to the official Signal app, which keeps working.
 You need an existing Signal account: Still cannot register a new phone number yet. If you
@@ -102,32 +114,47 @@ official app again with your number.
 Signal's servers stop accepting a client version about three months after its release.
 Still shows **Update due** 60 days after its libraries were last brought up to date.
 
-To update: in `signal-bridge/build.gradle.kts` raise the versions of
-`com.github.turasa:signal-network` and `libsignal-android` to match the latest signal-cli
-release, update `USER_AGENT` and `LIBRARIES_UPDATED` in `SignalEnvironment.kt`, check the
-other values in that file against signal-cli's `LiveConfig.java`, rebuild and install.
+To update: raise the `libsignal` tag in `rust/Cargo.toml` (and `ringrtc-android` in
+`signal-bridge/build.gradle.kts` when needed), update `USER_AGENT` and `LIBRARIES_UPDATED` in
+`rust/crates/still-signal/src/env.rs`, rebuild the native libraries with
+`boltffi pack android --release`, and rebuild and install the APK (or run
+`./tools/release-apk.sh`).
 
 ## How it is put together
 
-- `signal-bridge`: everything that speaks Signal. Storage is a Room database. `SignalClient`
-  is the only class the rest of the app uses.
-- `still-ui`: the screens, in Jetpack Compose with Mudita's
+- [`rust/`](rust/README.md): the Signal core ([`still-sqlite3mc`](rust/crates/still-sqlite3mc/README.md),
+  [`still-store`](rust/crates/still-store/README.md),
+  [`still-signal`](rust/crates/still-signal/README.md),
+  [`still-core`](rust/crates/still-core/README.md),
+  [`still-ffi`](rust/crates/still-ffi/README.md)), built on official `libsignal` Rust crates
+  and bridged to Kotlin via BoltFFI.
+- [`signal-bridge/`](signal-bridge/README.md): thin Android shell over the Rust core
+  (foreground service, Android Keystore key wrapping, wake locks, and RingRTC calls).
+  `SignalClient` is the only class the rest of the app uses.
+- [`still-ui/`](still-ui/README.md): the screens, in Jetpack Compose with Mudita's
   [MMD](https://github.com/mudita/MMD) components.
-- `app`: the activity, navigation and media handling.
+- [`app/`](app/README.md): the activity, navigation, and in-memory media viewing and playback.
+- [`tools/`](tools/README.md): release APK signing (`release-apk.sh`) and the desktop QR linking helper.
 
-Much of `signal-bridge` is a port of signal-cli's manager layer to Kotlin and Android. Calls
-use Signal's [RingRTC](https://github.com/signalapp/ringrtc).
+Calls use Signal's [RingRTC](https://github.com/signalapp/ringrtc).
 
 ## Privacy
 
 Still talks only to Signal's servers. It has no analytics, no crash reporting and no
-accounts of its own. Messages and keys are stored unencrypted in the app's private storage
-and rely on the phone's own encryption.
+accounts of its own.
+
+Messages, contacts and Signal keys are stored encrypted at rest in SQLite (`sqlite3mc` in
+SQLCipher v4 mode: `AES-256-CBC` with `HMAC-SHA512`) under a 256-bit key wrapped by
+hardware-backed Android Keystore (`AES-256-GCM`). Attachments are stored encrypted on disk
+(`.stla`, chunked `AES-256-GCM-SIV`) and decrypted directly in memory for photos and voice
+notes. Rust heap memory is zeroed on free via `zeroizing-alloc`.
 
 ## Licence
 
-GPL-3.0; see `LICENSE`. Still builds on signal-cli and Turasa's Signal libraries (GPL-3.0)
-and on libsignal and RingRTC (AGPL-3.0).
+GPL-3.0; see `LICENSE`. Still builds on Signal's [libsignal](https://github.com/signalapp/libsignal)
+and [RingRTC](https://github.com/signalapp/ringrtc) (AGPL-3.0), `sqlite3mc` (MIT), BoltFFI,
+and `zeroizing-alloc` (MIT/Apache-2.0), with protocol flow originally adapted from
+[signal-cli](https://github.com/AsamK/signal-cli) (GPL-3.0).
 
 "Signal" is a trademark of Signal Technology Foundation. "Mudita" and "Kompakt" are
 trademarks of Mudita.

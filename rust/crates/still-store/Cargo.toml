@@ -1,0 +1,24 @@
+[package]
+name = "still-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm-siv.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+libsignal-account-keys.workspace = true
+libsignal-protocol.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+still-sqlite3mc.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
