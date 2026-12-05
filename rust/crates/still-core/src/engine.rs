@@ -1508,7 +1508,11 @@ impl StillEngine {
             let Some(auth_ws) = sess.receive_loop.active_connection().await else {
                 return linking::LinkDeviceOutcome::NotConnected;
             };
-            linking::link_other_device(&auth_ws, &store, &qr).await
+            let outcome = linking::link_other_device(&auth_ws, &store, &qr).await;
+            if outcome == linking::LinkDeviceOutcome::Linked {
+                sess.send_queue.clear_no_linked_devices_cache();
+            }
+            outcome
         })
     }
 

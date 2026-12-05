@@ -45,6 +45,7 @@ const GIVE_UP_AFTER_MS: i64 = 24 * 3600 * 1000;
 const FLAG_TIMER_UPDATE: u32 = 2;
 const SEND_WAKELOCK_MS: u64 = 60_000;
 const MAX_MISMATCH_RETRIES: usize = 3;
+const NO_LINKED_DEVICES_CACHE_MS: i64 = 10 * 60 * 1000;
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -74,6 +75,7 @@ pub struct SendQueue {
     failures: AtomicU32,
     not_before_ms: AtomicI64,
     asked_wait_secs: AtomicI64,
+    no_linked_devices_until_ms: AtomicI64,
 }
 
 impl SendQueue {
@@ -104,7 +106,13 @@ impl SendQueue {
             failures: AtomicU32::new(0),
             not_before_ms: AtomicI64::new(0),
             asked_wait_secs: AtomicI64::new(0),
+            no_linked_devices_until_ms: AtomicI64::new(0),
         })
+    }
+
+    /// Clears the cached "0 linked devices" fast-path (e.g. right after linking a companion device).
+    pub fn clear_no_linked_devices_cache(&self) {
+        self.no_linked_devices_until_ms.store(0, Ordering::Relaxed);
     }
 
     /// Drains all `STATUS_SENDING` rows oldest-first. Returns `Some(wait_duration)` if rate-limited
@@ -1272,6 +1280,9 @@ impl SendQueue {
                 .collect();
 
             if devices.is_empty() {
+                if now_millis() < self.no_linked_devices_until_ms.load(Ordering::Relaxed) {
+                    return SendAttempt::Sent;
+                }
                 match self.establish_sessions(auth_ws, None, self_sid, None, None).await {
                     Ok(established) => {
                         devices = established
@@ -1282,14 +1293,19 @@ impl SendQueue {
                     Err(SessionSetupError::NotFound) => {
                         // Signal's `/v2/keys/{self}/*` excludes the caller's own device and
                         // returns 404 when no other linked devices exist on the account.
+                        self.no_linked_devices_until_ms
+                            .store(now_millis() + NO_LINKED_DEVICES_CACHE_MS, Ordering::Relaxed);
                         log::info!(
                             "Sync message: no linked devices on account (404); marking sent locally"
                         );
                         return SendAttempt::Sent;
                     }
                     Err(SessionSetupError::RateLimited(d)) => {
-                        self.record_rate_limit(d);
-                        return SendAttempt::RetryLater;
+                        // Never let best-effort self-sync prekey checks stall 1:1 messages or calls.
+                        let wait_ms = (d.as_millis() as i64).max(NO_LINKED_DEVICES_CACHE_MS);
+                        self.no_linked_devices_until_ms
+                            .store(now_millis() + wait_ms, Ordering::Relaxed);
+                        return SendAttempt::Sent;
                     }
                     Err(SessionSetupError::Network) => return SendAttempt::RetryLater,
                     Err(other) => {
@@ -1302,6 +1318,8 @@ impl SendQueue {
                 }
                 // Primary-only device with no linked peers: Note to Self succeeds locally!
                 if devices.is_empty() {
+                    self.no_linked_devices_until_ms
+                        .store(now_millis() + NO_LINKED_DEVICES_CACHE_MS, Ordering::Relaxed);
                     log::info!("Sync message: 0 linked devices on account; marking sent locally");
                     return SendAttempt::Sent;
                 }
