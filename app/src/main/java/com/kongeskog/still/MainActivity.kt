@@ -573,7 +573,7 @@ class MainActivity : ComponentActivity() {
             showSenders = current.isGroup,
             largeText = settings.largeText,
             enterSends = settings.enterSends,
-            replyingTo = replyTo?.let { target -> messages.firstOrNull { it.id == target } }?.let { "${it.sender ?: "You"}: ${it.body.ifEmpty { "Attachment" }}" },
+            replyingTo = replyTo?.let { target -> messages.firstOrNull { it.id == target } }?.let { "${it.sender ?: "You"}: ${messagePreview(it)}" },
             onCancelReply = onReplyDone,
             onBack = onBack,
             onDetails = onDetails,
@@ -642,11 +642,12 @@ class MainActivity : ComponentActivity() {
         }
         MessageScreen(
             MessageActionsUi(
-                body = current.body.ifEmpty { current.attachments.firstOrNull()?.name.orEmpty() }, sent = fullTime(current.sentAt), status = status.takeIf { current.outgoing },
-                own = current.outgoing,
+                body = messagePreview(current), sent = fullTime(current.sentAt), status = status.takeIf { current.outgoing },
+                own = current.outgoing && current.status != MessageStatus.Failed,
                 // Signal accepts edits for a day after sending.
                 canEdit = current.outgoing && current.body.isNotEmpty() && current.attachments.isEmpty() && current.status != MessageStatus.Failed &&
                     System.currentTimeMillis() - current.sentAt < DateUtils.DAY_IN_MILLIS,
+                canCopy = current.body.isNotEmpty(),
             ),
             onBack = onBack,
             onReact = { emoji -> client.react(current.id, emoji); onBack() },
@@ -770,6 +771,17 @@ class MainActivity : ComponentActivity() {
         "Not connected" -> getString(R.string.app_not_connected)
         else -> state
     }
+
+    private fun messagePreview(m: com.kongeskog.still.bridge.ChatMessage): String =
+        m.body.ifEmpty {
+            val att = m.attachments.firstOrNull()
+            when (att?.kind) {
+                AttachmentKind.Photo -> getString(com.kongeskog.still.ui.R.string.photo)
+                AttachmentKind.Voice -> getString(com.kongeskog.still.ui.R.string.voice_note)
+                AttachmentKind.File -> att.name.ifBlank { getString(com.kongeskog.still.ui.R.string.file) }
+                null -> ""
+            }
+        }
 
     private fun duration(seconds: Int): String = when {
         seconds == 0 -> getString(R.string.app_off)

@@ -155,13 +155,26 @@ impl EnvelopeProcessor {
                 },
                 None => None,
             };
-            let quote_text = quoted.as_ref().map(|q| {
-                q.body
-                    .as_deref()
-                    .filter(|b| !b.trim().is_empty())
-                    .unwrap_or("Attachment")
-                    .to_string()
-            });
+            let quote_text = match &quoted {
+                Some(q) => {
+                    if let Some(b) = q.body.as_deref().filter(|b| !b.trim().is_empty()) {
+                        Some(b.to_string())
+                    } else {
+                        let first = dao.attachments_of(q.id)?.into_iter().next();
+                        let label = match first {
+                            Some(a) if a.voice_note => "Voice note".to_string(),
+                            Some(a) if a.content_type.starts_with("image/") => "Photo".to_string(),
+                            Some(a) => a
+                                .file_name
+                                .filter(|n| !n.trim().is_empty())
+                                .unwrap_or_else(|| "File".to_string()),
+                            None => "Attachment".to_string(),
+                        };
+                        Some(label)
+                    }
+                }
+                None => None,
+            };
 
             let has_file = file.is_some();
             let id = dao.insert_message(&MessageRow {
