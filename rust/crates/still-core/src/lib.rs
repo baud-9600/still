@@ -3,11 +3,17 @@
 //! Shared across Android (via `still-ffi` / BoltFFI) and future Rust frontends
 //! (desktop GPUI, CLI) without leaking platform or FFI details.
 
+pub mod attachments;
+pub mod calls;
 pub mod directory;
+pub mod history;
 pub mod linking;
 pub mod platform;
+pub mod prekeys;
 pub mod processor;
 pub mod receive;
+pub mod registration;
+pub mod sender;
 
 use std::path::Path;
 
@@ -929,5 +935,551 @@ mod tests {
                 .unwrap(),
             MESSAGE_STATUS_READ
         );
+    }
+
+    #[tokio::test]
+    async fn prekey_manager_replenishes_rotates_and_prunes_preserving_active_keys() {
+        let db_file = TempDb::new("prekeys");
+        let store = db_file.open(0x41);
+        let mut rng = rand::rng();
+
+        let aci = Aci::from_uuid_bytes([0x61; 16]);
+        let pni = Pni::from_uuid_bytes([0x62; 16]);
+        let aci_id = IdentityKeyPair::generate(&mut rng);
+        let pni_id = IdentityKeyPair::generate(&mut rng);
+        let prep = prepare_secondary_link(
+            &make_provision_message(aci, pni, "+15551234567", &aci_id, &pni_id),
+            "Still",
+        )
+        .unwrap();
+        commit_secondary_link(&store, &prep, 2).unwrap();
+
+        let mgr = crate::prekeys::PreKeyManager::new(store.clone());
+        let t0 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+
+        // Low counts -> replenish 100 EC + 100 Kyber; signed/last-resort are brand new so not rotated.
+        let plan1 = mgr
+            .plan_refresh(AccountKind::Aci, 0, 0, t0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan1.one_time_ec.as_ref().unwrap().len(), 100);
+        assert_eq!(plan1.one_time_kyber.as_ref().unwrap().len(), 100);
+        assert!(plan1.signed.is_none());
+        assert!(plan1.last_resort_kyber.is_none());
+        mgr.commit_plan(&plan1).unwrap();
+
+        // Healthy counts 1h later -> no-op.
+        let plan_noop = mgr
+            .plan_refresh(AccountKind::Aci, 50, 50, t0 + 3_600_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(plan_noop.is_empty());
+
+        // 3 days later -> rotate signed EC + last-resort Kyber.
+        let t3d = t0 + 3 * 24 * 3600 * 1000;
+        let plan_rot = mgr
+            .plan_refresh(AccountKind::Aci, 50, 50, t3d)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(plan_rot.signed.is_some());
+        assert!(plan_rot.last_resort_kyber.is_some());
+        mgr.commit_plan(&plan_rot).unwrap();
+        assert_eq!(
+            store
+                .protocol_store(AccountKind::Aci)
+                .load_all_signed_pre_keys()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 35 days after t0 -> old signed + old last-resort pruned, active keys strictly preserved.
+        let t35d = t0 + 35 * 24 * 3600 * 1000;
+        let pruned = mgr.clean_up_rotated(AccountKind::Aci, t35d).unwrap();
+        assert_eq!(pruned, 2);
+        assert_eq!(
+            store
+                .protocol_store(AccountKind::Aci)
+                .load_all_signed_pre_keys()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .protocol_store(AccountKind::Aci)
+                .load_last_resort_kyber_pre_keys()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn attachment_manager_downloads_into_encrypted_vault_and_inlines_long_text() {
+        let db_file = TempDb::new("attachments");
+        let store = db_file.open(0x42);
+        let att_dir = std::env::temp_dir().join(format!(
+            "still-att-test-{}",
+            rand::Rng::random::<u64>(&mut rand::rng())
+        ));
+        let transport = Arc::new(SignalTransport::production().unwrap());
+        let mgr = crate::attachments::AttachmentManager::new(
+            store.clone(),
+            transport,
+            att_dir.clone(),
+        );
+
+        let (att_img, att_long, msg_long_id) = store
+            .with_conn(|conn| {
+                let dao = ChatDao::new(conn);
+                let tid = dao.insert_thread(&ThreadRow {
+                    id: 0,
+                    recipient_id: None,
+                    group_id: Some("g-att".into()),
+                    group_master_key: None,
+                    title: Some("Media".into()),
+                    last_message_at: 1000,
+                    snippet: None,
+                    unread: 0,
+                    expire_timer: 0,
+                    group_revision: 1,
+                    can_edit: false,
+                    muted: false,
+                    pinned: false,
+                    blocked: false,
+                    archived: false,
+                })?;
+                let m1 = dao.insert_message(&still_store::chats::MessageRow {
+                    id: 0,
+                    thread_id: tid,
+                    sender_id: None,
+                    sent_at: 1001,
+                    received_at: 1001,
+                    body: None,
+                    attachment_count: 1,
+                    status: 1,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: 0,
+                    revision_at: None,
+                })?;
+                let a1 = dao.insert_attachment(&still_store::chats::AttachmentRow {
+                    id: 0,
+                    message_id: m1,
+                    pointer: Some(vec![1]),
+                    content_type: "image/jpeg".into(),
+                    file_name: Some("photo.jpg".into()),
+                    size: 64,
+                    voice_note: false,
+                    local_path: None,
+                })?;
+                let m2 = dao.insert_message(&still_store::chats::MessageRow {
+                    id: 0,
+                    thread_id: tid,
+                    sender_id: None,
+                    sent_at: 1002,
+                    received_at: 1002,
+                    body: Some("truncated...".into()),
+                    attachment_count: 1,
+                    status: 1,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: 0,
+                    revision_at: None,
+                })?;
+                let a2 = dao.insert_attachment(&still_store::chats::AttachmentRow {
+                    id: 0,
+                    message_id: m2,
+                    pointer: Some(vec![1]),
+                    content_type: "text/x-signal-plain".into(),
+                    file_name: None,
+                    size: 128,
+                    voice_note: false,
+                    local_path: None,
+                })?;
+                Ok((
+                    dao.attachment(a1)?.unwrap(),
+                    dao.attachment(a2)?.unwrap(),
+                    m2,
+                ))
+            })
+            .unwrap();
+
+        // 1) Image downloaded -> stored encrypted in AttachmentVault (plaintext absent on disk).
+        let img_secret = b"TOP-SECRET-IMAGE-BYTES-NEVER-PLAINTEXT-ON-FLASH";
+        let enc_img = still_signal::cdn::encrypt_attachment(img_secret).unwrap();
+        assert!(
+            mgr.store_decrypted_download(
+                &att_img,
+                &enc_img.ciphertext,
+                &*enc_img.key,
+                &enc_img.digest,
+                Some(img_secret.len()),
+            )
+            .unwrap()
+        );
+        let stored_path = store
+            .with_conn(|conn| Ok(ChatDao::new(conn).attachment(att_img.id)?.unwrap().local_path))
+            .unwrap()
+            .expect("vault path recorded");
+        let on_disk = std::fs::read(&stored_path).unwrap();
+        assert!(!on_disk.windows(10).any(|w| w == b"TOP-SECRET"));
+        let roundtrip = mgr.read_attachment_bytes(std::path::Path::new(&stored_path)).unwrap();
+        assert_eq!(roundtrip.as_slice(), img_secret);
+
+        // 2) Long text `text/x-signal-plain` -> inlined into `message.body` and attachment row deleted.
+        let long_text = "This is a very long Signal message delivered via CDN attachment.";
+        let enc_long = still_signal::cdn::encrypt_attachment(long_text.as_bytes()).unwrap();
+        assert!(
+            mgr.store_decrypted_download(
+                &att_long,
+                &enc_long.ciphertext,
+                &*enc_long.key,
+                &enc_long.digest,
+                Some(long_text.len()),
+            )
+            .unwrap()
+        );
+        store
+            .with_conn(|conn| {
+                let dao = ChatDao::new(conn);
+                assert_eq!(
+                    dao.message(msg_long_id)?.unwrap().body.as_deref(),
+                    Some(long_text)
+                );
+                assert!(dao.attachment(att_long.id)?.is_none());
+                Ok(())
+            })
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&att_dir);
+    }
+
+    #[test]
+    fn history_import_decrypts_and_imports_contacts_chats_messages_and_reactions() {
+        let db_file = TempDb::new("history");
+        let store = db_file.open(0x43);
+
+        let self_aci = Aci::from_uuid_bytes([0x71; 16]);
+        let alice_aci = Aci::from_uuid_bytes([0x72; 16]);
+        let eph_key = [0x99u8; 32];
+        let secrets = still_signal::backup::derive_history_backup_secrets(eph_key, self_aci);
+
+        // Minimal protobuf encoder helpers for backup.proto frames.
+        fn varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn f_varint(field: u32, v: u64, out: &mut Vec<u8>) {
+            varint((field as u64) << 3, out);
+            varint(v, out);
+        }
+        fn f_bytes(field: u32, data: &[u8], out: &mut Vec<u8>) {
+            varint(((field as u64) << 3) | 2, out);
+            varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        }
+
+        // Frame 0: BackupInfo (skipped).
+        let frame_info = vec![0x08, 0x01];
+
+        // Frame 1: Recipient #1 = Self (field 5 = Self {}).
+        let mut r_self = Vec::new();
+        f_varint(1, 1, &mut r_self);
+        f_bytes(5, &[], &mut r_self);
+        let mut frame_r_self = Vec::new();
+        f_bytes(2, &r_self, &mut frame_r_self);
+
+        // Frame 2: Recipient #2 = Alice Contact.
+        let mut contact = Vec::new();
+        f_bytes(
+            1,
+            libsignal_core::ServiceId::from(alice_aci).raw_uuid().as_bytes(),
+            &mut contact,
+        );
+        f_varint(4, 15559990000, &mut contact);
+        f_bytes(11, b"Alice", &mut contact);
+        let mut r_alice = Vec::new();
+        f_varint(1, 2, &mut r_alice);
+        f_bytes(2, &contact, &mut r_alice);
+        let mut frame_r_alice = Vec::new();
+        f_bytes(2, &r_alice, &mut frame_r_alice);
+
+        // Frame 3: Chat #10 with Alice (pinned=1, expireTimer=600_000ms).
+        let mut chat = Vec::new();
+        f_varint(1, 10, &mut chat);
+        f_varint(2, 2, &mut chat);
+        f_varint(4, 1, &mut chat); // pinnedOrder
+        f_varint(5, 600_000, &mut chat); // expireTimerMs
+        let mut frame_chat = Vec::new();
+        f_bytes(3, &chat, &mut frame_chat);
+
+        // Frame 4: ChatItem incoming message from Alice with reaction from Self.
+        let mut text = Vec::new();
+        f_bytes(1, b"Imported history hello!", &mut text);
+        let mut reaction = Vec::new();
+        f_bytes(1, "❤️".as_bytes(), &mut reaction);
+        f_varint(2, 1, &mut reaction); // Self
+        let mut standard = Vec::new();
+        f_bytes(2, &text, &mut standard);
+        f_bytes(6, &reaction, &mut standard);
+        let mut incoming_details = Vec::new();
+        f_varint(1, 1_700_000_000_500, &mut incoming_details);
+        let mut item = Vec::new();
+        f_varint(1, 10, &mut item);
+        f_varint(2, 2, &mut item); // author Alice
+        f_varint(3, 1_700_000_000_000, &mut item);
+        f_bytes(8, &incoming_details, &mut item);
+        f_bytes(11, &standard, &mut item);
+        let mut frame_item = Vec::new();
+        f_bytes(4, &item, &mut frame_item);
+
+        let archive = still_signal::backup::encrypt_backup_frames(
+            &[frame_info, frame_r_self, frame_r_alice, frame_chat, frame_item],
+            &secrets,
+        )
+        .unwrap();
+
+        let mut progress_steps = Vec::new();
+        let count = crate::history::import_archive_bytes(
+            &store,
+            &self_aci.service_id_string(),
+            eph_key,
+            &archive,
+            &mut |p| {
+                if let Some(s) = p {
+                    progress_steps.push(s.to_owned());
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert!(!progress_steps.is_empty());
+
+        store
+            .with_conn(|conn| {
+                let dao = ChatDao::new(conn);
+                let alice = dao
+                    .recipient_by_aci(&alice_aci.service_id_string())?
+                    .expect("alice imported");
+                assert_eq!(alice.profile_name.as_deref(), Some("Alice"));
+                assert_eq!(alice.e164.as_deref(), Some("+15559990000"));
+
+                let thread = dao.thread_by_recipient(alice.id)?.expect("chat imported");
+                assert!(thread.pinned);
+                assert_eq!(thread.expire_timer, 600);
+                assert_eq!(thread.snippet.as_deref(), Some("Imported history hello!"));
+
+                let msgs = dao.messages(thread.id, 10)?;
+                assert_eq!(msgs.len(), 1);
+                assert_eq!(msgs[0].body.as_deref(), Some("Imported history hello!"));
+                assert_eq!(msgs[0].reactions.as_deref(), Some("❤️"));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn signup_primary_promotion_safety_retry_and_calls_bridge() {
+        let db_file = TempDb::new("reg-calls");
+        let store = db_file.open(0x44);
+        let mut rng = rand::rng();
+
+        let self_aci = Aci::from_uuid_bytes([0x81; 16]);
+        let self_pni = Pni::from_uuid_bytes([0x82; 16]);
+        let remote_aci = Aci::from_uuid_bytes([0x83; 16]);
+
+        let aci_id = IdentityKeyPair::generate(&mut rng);
+        let pni_id = IdentityKeyPair::generate(&mut rng);
+        let bundle =
+            crate::registration::PrimaryKeysBundle::generate(aci_id, pni_id, [0x55; 32]).unwrap();
+        let resp = crate::registration::make_register_response(
+            self_aci,
+            Some(self_pni),
+            Some("+15553334444".into()),
+            true,
+        );
+
+        let pool = AccountEntropyPool::generate(&mut rng).to_string();
+        crate::registration::commit_signup_account(
+            &store,
+            &bundle,
+            &resp,
+            Some("+15553334444"),
+            Some(&pool),
+            None,
+            "Still User",
+        )
+        .unwrap();
+
+        store
+            .with_conn(|conn| {
+                let acct = AccountDao::new(conn);
+                assert_eq!(acct.device_id()?, 1);
+                assert_eq!(acct.get_string(keys::PIN_RESTORE_OFFERED)?.as_deref(), Some("true"));
+                assert_eq!(acct.get_string(keys::PENDING_NAME)?.as_deref(), Some("Still User"));
+                Ok(())
+            })
+            .unwrap();
+
+        // Store remote identity and test CallsBridge 32-byte key extraction + proto conversion.
+        let remote_id = IdentityKeyPair::generate(&mut rng);
+        store
+            .protocol_store(AccountKind::Aci)
+            .force_save_identity(&remote_aci.service_id_string(), remote_id.identity_key())
+            .unwrap();
+        let call_keys = crate::calls::peer_call_keys(&store, &remote_aci.service_id_string())
+            .unwrap()
+            .expect("call keys found");
+        assert_eq!(call_keys.remote_public_key_32.len(), 32);
+        assert_eq!(call_keys.local_public_key_32.len(), 32);
+
+        let offer_proto = crate::calls::OutgoingCallMessage::Offer {
+            call_id: 99,
+            video: false,
+            opaque: vec![1, 2, 3],
+            destination_device_id: Some(1),
+        }
+        .into_proto();
+        assert_eq!(offer_proto.offer.unwrap().id, Some(99));
+        assert_eq!(offer_proto.destination_device_id, Some(1));
+
+        // Safety-number approval & message retry via SendQueue.
+        let new_remote_id = IdentityKeyPair::generate(&mut rng);
+        let (retry_tid, retry_mid) = store
+            .with_conn(|conn| {
+                let dao = ChatDao::new(conn);
+                let rid = dao.insert_recipient(&still_store::chats::RecipientRow {
+                    id: 0,
+                    aci: Some(remote_aci.service_id_string()),
+                    pni: None,
+                    e164: None,
+                    name: Some("Remote".into()),
+                    profile_key: None,
+                    profile_name: None,
+                    profile_fetched_at: 0,
+                    expire_timer_version: 0,
+                })?;
+                let tid = dao.insert_thread(&ThreadRow {
+                    id: 0,
+                    recipient_id: Some(rid),
+                    group_id: None,
+                    group_master_key: None,
+                    title: None,
+                    last_message_at: 0,
+                    snippet: None,
+                    unread: 0,
+                    expire_timer: 0,
+                    group_revision: -1,
+                    can_edit: false,
+                    muted: false,
+                    pinned: false,
+                    blocked: false,
+                    archived: false,
+                })?;
+                let mid = dao.insert_message(&still_store::chats::MessageRow {
+                    id: 0,
+                    thread_id: tid,
+                    sender_id: None,
+                    sent_at: 5000,
+                    received_at: 5000,
+                    body: Some("retry me".into()),
+                    attachment_count: 0,
+                    status: still_store::chats::MESSAGE_STATUS_FAILED,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: 0,
+                    revision_at: None,
+                })?;
+                let k = format!("{}{}", keys::PENDING_IDENTITY_PREFIX, remote_aci.service_id_string());
+                AccountDao::new(conn).put_bytes(&k, &new_remote_id.identity_key().serialize())?;
+                Ok((tid, mid))
+            })
+            .unwrap();
+        let transport = Arc::new(SignalTransport::production().unwrap());
+        let att_mgr = Arc::new(crate::attachments::AttachmentManager::new(
+            store.clone(),
+            transport,
+            std::env::temp_dir(),
+        ));
+        let send_q = crate::sender::SendQueue::from_store(
+            store.clone(),
+            att_mgr,
+            Arc::new(DesktopPower),
+        )
+        .unwrap();
+        send_q.approve_identity_and_retry(retry_mid, retry_tid).unwrap();
+        assert_eq!(
+            store
+                .protocol_store(AccountKind::Aci)
+                .stored_identity_key(&remote_aci.service_id_string())
+                .unwrap()
+                .unwrap(),
+            *new_remote_id.identity_key()
+        );
+        assert_eq!(
+            store
+                .with_conn(|conn| Ok(ChatDao::new(conn).message(retry_mid)?.unwrap().status))
+                .unwrap(),
+            still_store::chats::MESSAGE_STATUS_SENDING
+        );
+
+        // Primary promotion clears stale sessions while keeping device 1 + prekeys valid.
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO session (account, address, deviceId, record) VALUES (0, 'old', 2, X'01')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let new_bundle = crate::registration::PrimaryKeysBundle::generate(
+            bundle.aci_identity,
+            bundle.pni_identity,
+            [0x55; 32],
+        )
+        .unwrap();
+        crate::registration::commit_primary_promotion(&store, &new_bundle, &resp).unwrap();
+        store
+            .with_conn(|conn| {
+                let sess_count: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM session", [], |r| r.get(0))?;
+                assert_eq!(sess_count, 0);
+                assert_eq!(AccountDao::new(conn).device_id()?, 1);
+                Ok(())
+            })
+            .unwrap();
     }
 }

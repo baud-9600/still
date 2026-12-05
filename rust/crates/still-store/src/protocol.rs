@@ -51,6 +51,25 @@ impl<'a> PreKeyDao<'a> {
         Self { conn }
     }
 
+    pub fn put_ec_pre_key(
+        &self,
+        account: AccountKind,
+        id: PreKeyId,
+        record: &PreKeyRecord,
+    ) -> Result<()> {
+        let bytes = Zeroizing::new(
+            record
+                .serialize()
+                .map_err(|e| StoreError::InvalidData(e.to_string()))?,
+        );
+        self.conn.execute(
+            "INSERT OR REPLACE INTO prekey (account, id, record, staleAt)
+             VALUES (?1, ?2, ?3, NULL)",
+            params![account.as_i32(), u32::from(id) as i64, bytes.as_slice()],
+        )?;
+        Ok(())
+    }
+
     pub fn put_signed_pre_key(
         &self,
         account: AccountKind,
@@ -275,6 +294,105 @@ impl SignalProtocolStore {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(ids)
+    }
+
+    /// Returns all active session device IDs (including device 1) for `address_name`.
+    pub fn all_device_sessions(&self, address_name: &str) -> Result<Vec<DeviceId>> {
+        let conn = self.lock_store()?;
+        let mut stmt = conn.prepare(
+            "SELECT deviceId FROM session WHERE account = ?1 AND address = ?2 ORDER BY deviceId",
+        )?;
+        let ids = stmt
+            .query_map(params![self.account.as_i32(), address_name], |r| {
+                r.get::<_, u32>(0)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|d| u8::try_from(d).ok().and_then(|v| DeviceId::new(v).ok()))
+            .collect())
+    }
+
+    pub fn has_session(&self, address: &ProtocolAddress) -> Result<bool> {
+        let conn = self.lock_store()?;
+        let existing: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT record FROM session WHERE account = ?1 AND address = ?2 AND deviceId = ?3",
+                params![
+                    self.account.as_i32(),
+                    address.name(),
+                    u32::from(address.device_id()) as i64
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            Some(blob) => {
+                let blob = Zeroizing::new(blob);
+                let rec = SessionRecord::deserialize(&blob)
+                    .map_err(|e| StoreError::InvalidData(e.to_string()))?;
+                Ok(rec
+                    .has_usable_sender_chain(
+                        std::time::SystemTime::now(),
+                        libsignal_protocol::SessionUsabilityRequirements::empty(),
+                    )
+                    .unwrap_or(false))
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub fn load_session_record(&self, address: &ProtocolAddress) -> Result<Option<SessionRecord>> {
+        let conn = self.lock_store()?;
+        let existing: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT record FROM session WHERE account = ?1 AND address = ?2 AND deviceId = ?3",
+                params![
+                    self.account.as_i32(),
+                    address.name(),
+                    u32::from(address.device_id()) as i64
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        existing
+            .map(|blob| {
+                let blob = Zeroizing::new(blob);
+                SessionRecord::deserialize(&blob)
+                    .map_err(|e| StoreError::InvalidData(e.to_string()))
+            })
+            .transpose()
+    }
+
+    pub fn stored_identity_key(&self, address_name: &str) -> Result<Option<IdentityKey>> {
+        let conn = self.lock_store()?;
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT identityKey FROM identity WHERE account = ?1 AND address = ?2",
+                params![self.account.as_i32(), address_name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        blob.map(|b| {
+            IdentityKey::decode(&b).map_err(|e| StoreError::InvalidData(e.to_string()))
+        })
+        .transpose()
+    }
+
+    /// Explicitly accepts and overwrites a remote identity key (e.g., when user retries after a safety number change).
+    pub fn force_save_identity(&self, address_name: &str, key: &IdentityKey) -> Result<()> {
+        let conn = self.lock_store()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO identity (account, address, identityKey, addedAt, trust)
+             VALUES (?1, ?2, ?3, ?4, 0)",
+            params![
+                self.account.as_i32(),
+                address_name,
+                key.serialize().as_ref(),
+                now_millis()
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn delete_session(&self, address: &ProtocolAddress) -> Result<()> {

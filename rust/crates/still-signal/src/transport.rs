@@ -19,24 +19,31 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use libsignal_core::{Aci, DeviceId};
+use libsignal_net::auth::Auth as SvrAuth;
 use libsignal_net::certs::SIGNAL_ROOT_CERTIFICATES;
 use libsignal_net::chat::server_requests::{ProvisioningEvent, ServerEvent};
 use libsignal_net::chat::{
-    AuthenticatedChatHeaders, ChatConnection, ChatHeaders, LanguageList, Request as WsRequest,
-    Response as WsResponse, UnauthenticatedChatHeaders,
+    AuthenticatedChatHeaders, ChatConnection, ChatHeaders, ConnectError as ChatConnectError,
+    LanguageList, Request as WsRequest, Response as WsResponse, UnauthenticatedChatHeaders,
 };
 use libsignal_net::connect_state::{
     ConnectState, ConnectionResources, DefaultConnectorFactory, PreconnectingFactory,
     SUGGESTED_CONNECT_CONFIG, SUGGESTED_TLS_PRECONNECT_LIFETIME,
 };
+use libsignal_net::enclave::{EnclaveEndpoint, IntoAttestedConnection as _, SvrSgx};
 use libsignal_net::env::constants::{CHAT_PROVISIONING_PATH, CHAT_WEBSOCKET_PATH};
 use libsignal_net::env::{Env, StaticIpOrder, UserAgent};
 use libsignal_net::infra::dns::DnsResolver;
 use libsignal_net::infra::host::Host;
-use libsignal_net::infra::route::{DirectOrProxyMode, DirectOrProxyProvider};
-use libsignal_net::infra::{EnableDomainFronting, EnforceMinimumTls, OverrideNagleAlgorithm};
+use libsignal_net::infra::route::{DirectOrProxyMode, DirectOrProxyProvider, RouteProviderExt as _};
+use libsignal_net::infra::ws::attested::AttestedConnection;
+use libsignal_net::infra::{
+    AsHttpHeader as _, EnableDomainFronting, EnforceMinimumTls, OverrideNagleAlgorithm,
+};
+use libsignal_net::svr::SvrConnection;
+use libsignal_net::svr2;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
 use crate::env::USER_AGENT;
@@ -236,6 +243,114 @@ impl SignalTransport {
             }),
         );
         Ok((conn, rx))
+    }
+
+    /// Opens an unauthenticated chat WebSocket with a raw disconnect notification
+    /// (adapter for `libsignal_net_chat::registration::ConnectUnauthChat`).
+    pub async fn connect_unauthenticated_for_registration(
+        &self,
+        on_disconnect: oneshot::Sender<std::convert::Infallible>,
+    ) -> std::result::Result<libsignal_net_chat::api::Unauth<ChatConnection>, ChatConnectError> {
+        let chat_connect = &self.env.chat_domain_config.connect;
+        let rx = self.network_change_tx.subscribe();
+        let resources = ConnectionResources {
+            connect_state: &self.connect,
+            dns_resolver: &self.dns_resolver,
+            network_change_event: &rx,
+            confirmation_header_name: chat_connect
+                .confirmation_header_name
+                .map(HeaderName::from_static),
+        };
+        let route_provider = DirectOrProxyProvider {
+            inner: chat_connect.route_provider_with_options(
+                EnableDomainFronting::No,
+                EnforceMinimumTls::Yes,
+                OverrideNagleAlgorithm::OverrideToOff,
+            ),
+            mode: DirectOrProxyMode::DirectOnly,
+        };
+        let pending = ChatConnection::start_connect_with(
+            resources,
+            chat_connect.service,
+            route_provider,
+            CHAT_WEBSOCKET_PATH,
+            &self.user_agent,
+            self.env.chat_ws_config,
+            Some(
+                UnauthenticatedChatHeaders {
+                    languages: LanguageList::default(),
+                }
+                .into(),
+            ),
+            "registration",
+        )
+        .await?;
+
+        let mut on_disconnect = Some(on_disconnect);
+        let conn = ChatConnection::finish_connect(
+            tokio::runtime::Handle::current(),
+            pending,
+            HashMap::new(),
+            Box::new(move |evt| {
+                if matches!(evt, libsignal_net::chat::ws::ListenerEvent::Finished(_)) {
+                    let _ = on_disconnect.take();
+                }
+            }),
+        );
+        Ok(libsignal_net_chat::api::Unauth(conn))
+    }
+
+    /// Returns the configured SVR2 SGX enclave endpoints (current first, then previous if any).
+    pub fn svr2_endpoints(&self) -> Vec<&EnclaveEndpoint<'static, SvrSgx>> {
+        let mut out = vec![&self.env.svr2.current];
+        if let Some(prev) = self.env.svr2.previous.as_ref() {
+            out.push(prev);
+        }
+        out
+    }
+
+    /// Connects an SGX-attested WebSocket to an SVR2 enclave endpoint.
+    pub async fn connect_svr2(
+        &self,
+        endpoint: &EnclaveEndpoint<'static, SvrSgx>,
+        auth: &SvrAuth,
+    ) -> std::result::Result<AttestedConnection, svr2::Error> {
+        let rx = self.network_change_tx.subscribe();
+        let resources = ConnectionResources {
+            connect_state: &self.connect,
+            dns_resolver: &self.dns_resolver,
+            network_change_event: &rx,
+            confirmation_header_name: endpoint
+                .domain_config
+                .connect
+                .confirmation_header_name
+                .map(HeaderName::from_static),
+        };
+        let ua = self.user_agent.as_header();
+        let route_provider = DirectOrProxyProvider {
+            inner: endpoint
+                .enclave_websocket_provider_with_options(
+                    EnableDomainFronting::No,
+                    EnforceMinimumTls::Yes,
+                    OverrideNagleAlgorithm::OverrideToOff,
+                )
+                .map_routes(move |mut route| {
+                    route.fragment.headers.extend([ua.clone()]);
+                    route
+                }),
+            mode: DirectOrProxyMode::DirectOnly,
+        };
+        let svr_conn = SvrConnection::<SvrSgx>::connect(
+            resources,
+            endpoint.domain_config.connect.service,
+            route_provider,
+            endpoint.ws_config,
+            &endpoint.params,
+            auth,
+        )
+        .await
+        .map_err(svr2::Error::from_enclave_error)?;
+        Ok(svr_conn.into_labeled_connection().0)
     }
 
     /// Sends a keep-alive request over an open [`ChatConnection`].

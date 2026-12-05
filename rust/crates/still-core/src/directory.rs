@@ -515,6 +515,7 @@ fn signal_error_category(e: &SignalError) -> &'static str {
         SignalError::ClientDeprecated => "client_deprecated",
         SignalError::Config(_) => "config",
         SignalError::InvalidEnvelope(_) => "invalid_envelope",
+        SignalError::RateLimited(_) => "rate_limited",
         SignalError::Verification(_) => "verification",
     }
 }

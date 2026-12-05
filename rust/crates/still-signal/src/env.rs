@@ -14,6 +14,20 @@ pub const LIBRARIES_UPDATED: &str = "2026-11-21";
 
 pub const CHAT_HTTP_HOST: &str = "chat.signal.org";
 pub const STORAGE_HTTP_HOST: &str = "storage.signal.org";
+pub const CDN0_HTTP_HOST: &str = "cdn.signal.org";
+pub const CDN2_HTTP_HOST: &str = "cdn2.signal.org";
+pub const CDN3_HTTP_HOST: &str = "cdn3.signal.org";
+
+pub const CAPTCHA_URL: &str = "https://signalcaptchas.org/registration/generate.html";
+
+pub fn cdn_host(cdn_number: u32) -> Option<&'static str> {
+    match cdn_number {
+        0 => Some(CDN0_HTTP_HOST),
+        2 => Some(CDN2_HTTP_HOST),
+        3 => Some(CDN3_HTTP_HOST),
+        _ => None,
+    }
+}
 
 pub const UNIDENTIFIED_SENDER_TRUST_ROOTS_B64: &[&str] = &[
     "BXu6QIKVz5MA8gstzfOgRQGqyLqOwNKHL6INkv3IHWMF",

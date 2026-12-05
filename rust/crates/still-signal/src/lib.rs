@@ -1,11 +1,17 @@
 //! Signal protocol, wire protobufs, cipher, provisioning, directory, and network transport
 //! built directly on official `signalapp/libsignal` v0.106.1 crates.
 
+pub mod backup;
+pub mod calling;
+pub mod cdn;
 pub mod cipher;
 pub mod directory;
 pub mod env;
+pub mod keys;
+pub mod messages;
 pub mod proto;
 pub mod provisioning;
+pub mod registration;
 pub mod transport;
 
 use libsignal_account_keys::AccountEntropyPool;
@@ -39,6 +45,8 @@ pub enum SignalError {
     Transport(String),
     #[error("HTTP {status} from {endpoint}")]
     HttpStatus { endpoint: &'static str, status: u16 },
+    #[error("rate limited by Signal (retry after {0:?})")]
+    RateLimited(std::time::Duration),
     #[error("verification failed: {0}")]
     Verification(&'static str),
 }

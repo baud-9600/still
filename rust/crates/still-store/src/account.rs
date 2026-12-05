@@ -33,6 +33,8 @@ pub mod keys {
     pub const PNI_IDENTITY_PRIVATE: &str = "pni.identity.private";
     pub const ACI_REGISTRATION_ID: &str = "aci.registration_id";
     pub const PNI_REGISTRATION_ID: &str = "pni.registration_id";
+    pub const ACI_NEXT_PREKEY_ID: &str = "aci.next_prekey_id";
+    pub const PNI_NEXT_PREKEY_ID: &str = "pni.next_prekey_id";
     pub const ACI_NEXT_SIGNED_PREKEY_ID: &str = "aci.next_signed_prekey_id";
     pub const PNI_NEXT_SIGNED_PREKEY_ID: &str = "pni.next_signed_prekey_id";
     pub const ACI_NEXT_KYBER_PREKEY_ID: &str = "aci.next_kyber_prekey_id";
@@ -44,6 +46,10 @@ pub mod keys {
     pub const HISTORY_EPHEMERAL_KEY: &str = "history.ephemeral_key";
     pub const STORAGE_VERSION: &str = "storage.version";
     pub const CONTACTS_REQUESTED_AT: &str = "contacts.requested_at";
+    pub const PENDING_NAME: &str = "profile.pending_name";
+    pub const SETTING_READ_RECEIPTS: &str = "setting.read_receipts";
+    pub const SETTING_TYPING: &str = "setting.typing";
+    pub const PENDING_IDENTITY_PREFIX: &str = "identity.pending.";
 }
 
 /// Low-level `key_value` accessors over a borrowed SQLite connection.

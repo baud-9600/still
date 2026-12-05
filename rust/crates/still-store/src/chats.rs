@@ -968,6 +968,148 @@ impl<'a> ChatDao<'a> {
         )?;
         Ok(())
     }
+
+    // --- SendQueue, Attachments, and Group member helpers ---
+
+    pub fn pending_sends(&self) -> Result<Vec<MessageRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, threadId, senderId, sentAt, receivedAt, body, attachmentCount, status,
+                    expiresIn, expireStartedAt, unread, quoteText, quoteAuthorId, edited,
+                    quoteSentAt, kind, revisionAt
+             FROM message WHERE senderId IS NULL AND status = 0 ORDER BY sentAt",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_message)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_status(&self, id: i64, status: i32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE message SET status = ?1 WHERE id = ?2",
+            params![status, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn retry(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE message SET status = 0 WHERE id = ?1 AND status = 4",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn fail_old_sends(&self, before_ms: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE message SET status = 4 WHERE senderId IS NULL AND status = 0 AND sentAt < ?1",
+            [before_ms],
+        )?)
+    }
+
+    pub fn set_body(&self, id: i64, body: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE message SET body = ?1 WHERE id = ?2",
+            params![body, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn own_reaction(&self, message_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT emoji FROM reaction WHERE messageId = ?1 AND reactorId = 0",
+                [message_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn member_acis(&self, thread_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.aci FROM group_member g
+             JOIN recipient r ON r.id = g.recipientId
+             WHERE g.threadId = ?1 AND r.aci IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([thread_id], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn attachment(&self, id: i64) -> Result<Option<AttachmentRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, messageId, pointer, contentType, fileName, size, voiceNote, localPath
+                 FROM attachment WHERE id = ?1",
+                [id],
+                row_to_attachment,
+            )
+            .optional()?)
+    }
+
+    pub fn attachments_of(&self, message_id: i64) -> Result<Vec<AttachmentRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, messageId, pointer, contentType, fileName, size, voiceNote, localPath
+             FROM attachment WHERE messageId = ?1",
+        )?;
+        let rows = stmt
+            .query_map([message_id], row_to_attachment)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn attachments_to_fetch(&self, max_size: i64, since_ms: i64) -> Result<Vec<AttachmentRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.messageId, a.pointer, a.contentType, a.fileName, a.size, a.voiceNote, a.localPath
+             FROM attachment a
+             JOIN message m ON m.id = a.messageId
+             WHERE a.localPath IS NULL AND a.pointer IS NOT NULL
+               AND (a.voiceNote = 1 OR a.contentType LIKE 'image/%' OR a.contentType LIKE 'text/x-signal-plain%')
+               AND a.size <= ?1 AND m.receivedAt > ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![max_size, since_ms], row_to_attachment)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_attachment_pointer(&self, id: i64, pointer: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "UPDATE attachment SET pointer = ?1 WHERE id = ?2",
+            params![pointer, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_attachment_path(&self, id: i64, path: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE attachment SET localPath = ?1 WHERE id = ?2",
+            params![path, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_attachment(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM attachment WHERE id = ?1", [id])?;
+        Ok(())
+    }
+}
+
+fn row_to_attachment(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRow> {
+    Ok(AttachmentRow {
+        id: r.get(0)?,
+        message_id: r.get(1)?,
+        pointer: r.get(2)?,
+        content_type: r.get(3)?,
+        file_name: r.get(4)?,
+        size: r.get(5)?,
+        voice_note: r.get::<_, i32>(6)? != 0,
+        local_path: r.get(7)?,
+    })
 }
 
 fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {

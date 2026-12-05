@@ -21,6 +21,7 @@ boltffi = "0.32.1"
 boring = { version = "5.0", default-features = false }
 bytes = "1"
 cc = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures = "0.3"
 hex = "0.4"
 hkdf = "0.13"
@@ -48,6 +49,7 @@ zeroize = { version = "1.9", features = ["derive"] }
 zeroizing-alloc = "0.1.1"
 
 # Official Signal libsignal crates pinned to the same release Still tracks (v0.106.1).
+attest = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.1" }
 libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.1" }
 libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.1" }
 libsignal-net = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.1" }
