@@ -1,0 +1,30 @@
+[package]
+name = "still-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+libsignal-account-keys.workspace = true
+libsignal-core.workspace = true
+libsignal-net.workspace = true
+libsignal-net-chat.workspace = true
+libsignal-protocol.workspace = true
+log.workspace = true
+prost.workspace = true
+rand.workspace = true
+still-signal.workspace = true
+still-store.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+zkgroup.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true

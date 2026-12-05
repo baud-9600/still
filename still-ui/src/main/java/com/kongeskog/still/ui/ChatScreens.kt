@@ -173,6 +173,8 @@ fun ConversationScreen(
     onRecordSend: () -> Unit = {},
     /** Set where a voice call can be placed: a conversation with one other person. */
     onCall: (() -> Unit)? = null,
+    /** Stable identity for composer draft/typing state (defaults to [title]). */
+    conversationKey: Any = title,
     onSend: ((String) -> Unit)?,
 ) {
     val list = rememberLazyListState()
@@ -244,7 +246,7 @@ fun ConversationScreen(
                     SquareButton(Icons.Send, "Send voice note", onRecordSend)
                 }
             } else {
-                Composer(title, editing, enterSends, onTyping, onAttach, onRecord, onSend)
+                Composer(conversationKey, editing, enterSends, onTyping, onAttach, onRecord, onSend)
             }
         }
         HorizontalDividerMMD()
@@ -316,7 +318,7 @@ private fun Bubble(
 
 @Composable
 private fun Composer(
-    conversation: String, editing: String?, enterSends: Boolean, onTyping: (Boolean) -> Unit,
+    conversation: Any, editing: String?, enterSends: Boolean, onTyping: (Boolean) -> Unit,
     onAttach: () -> Unit, onRecord: () -> Unit, onSend: (String) -> Unit,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
@@ -385,14 +387,34 @@ private fun BubbleImage(path: String, onClick: () -> Unit) {
     }
 }
 
+/** Optional hook allowing the app layer to decrypt encrypted `.stla` images directly in RAM. */
+object AttachmentMedia {
+    @Volatile
+    var readBytes: ((String) -> ByteArray?)? = null
+}
+
 /** Decodes a picture no larger than about [maxSide] pixels on its longer side. */
 fun decode(path: String, maxSide: Int): ImageBitmap? = try {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
-    var sample = 1
-    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
-    BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
-} catch (e: Exception) {
+    val loader = AttachmentMedia.readBytes
+    if (loader != null && path.endsWith(".stla")) {
+        val bytes = loader(path) ?: return null
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+        } finally {
+            bytes.fill(0)
+        }
+    } else {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
+        BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+    }
+} catch (_: Throwable) {
     null
 }
 

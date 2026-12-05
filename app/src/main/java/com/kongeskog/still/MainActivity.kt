@@ -52,20 +52,22 @@ import com.kongeskog.still.ui.MessageActionsUi
 import com.kongeskog.still.bridge.Settings
 import com.kongeskog.still.bridge.Preview
 import android.Manifest
-import android.app.AlarmManager
-import android.app.PendingIntent
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.pm.PackageManager
+import android.util.Log
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.produceState
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import com.kongeskog.still.bridge.AttachmentKind
 import com.kongeskog.still.ui.AttachmentItem
+import com.kongeskog.still.ui.AttachmentMedia
 import com.kongeskog.still.ui.AttachmentType
 import com.kongeskog.still.ui.PhotoScreen
 import com.kongeskog.still.ui.RecordingUi
-import android.content.ClipboardManager
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -103,12 +105,20 @@ private sealed interface Nav {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        clearOpenCache(this)
+        clearOutboxCache(this)
         takeThread(intent)
         val client = SignalClient.get(this)
+        AttachmentMedia.readBytes = client::readAttachmentBytes
         setContent {
             ThemeMMD {
                 var loaded by remember { mutableStateOf(false) }
-                LaunchedEffect(Unit) { client.load(); loaded = true }
+                LaunchedEffect(Unit) {
+                    runCatching { client.load() }.onFailure {
+                        Log.e("Still", "Could not open Still store: ${it.javaClass.simpleName}")
+                    }
+                    loaded = true
+                }
                 val account by client.account.collectAsState()
                 var page by remember { mutableStateOf(Page.Welcome) }
 
@@ -136,7 +146,7 @@ class MainActivity : ComponentActivity() {
         if (uri == null) return@registerForActivityResult
         lifecycleScope.launch {
             val file = withContext(Dispatchers.IO) { importUri(this@MainActivity, uri) } ?: return@launch
-            SignalClient.get(this@MainActivity).sendFile(thread, file.path, file.contentType, file.name, voiceNote = false)
+            SignalClient.get(this@MainActivity).enqueueFile(thread, file.path, file.contentType, file.name, voiceNote = false)
         }
     }
     private val microphone = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -171,6 +181,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Any external viewer opened for an ephemeral decrypted file has finished once Still resumes.
+        clearOpenCache(this)
         resumed = true
         resumes.value++
         publishVisible()
@@ -257,8 +269,13 @@ class MainActivity : ComponentActivity() {
                 NewGroupScreen(contacts.map { ContactItem(it.id, it.name, it.number) }, busy, onBack = pop) { name, members ->
                     busy = true
                     scope.launch {
-                        val thread = client.createGroup(name, members)
-                        busy = false
+                        val thread = try {
+                            client.createGroup(name, members)
+                        } catch (_: Exception) {
+                            null
+                        } finally {
+                            busy = false
+                        }
                         if (thread != null) { stack.clear(); stack.addAll(listOf(Nav.Threads, Nav.Chat(thread))) }
                     }
                 }
@@ -305,7 +322,12 @@ class MainActivity : ComponentActivity() {
                 val thread by remember(top.thread) { client.thread(top.thread) }.collectAsState(null)
                 MemberScreen(
                     top.name, canRemove = thread?.canEdit == true, onBack = pop,
-                    onMessage = { scope.launch { val chat = client.threadWith(top.member); stack.clear(); stack.addAll(listOf(Nav.Threads, Nav.Chat(chat))) } },
+                    onMessage = {
+                        scope.launch {
+                            val chat = runCatching { client.threadWith(top.member) }.getOrNull() ?: return@launch
+                            stack.clear(); stack.addAll(listOf(Nav.Threads, Nav.Chat(chat)))
+                        }
+                    },
                     onRemove = { client.removeMember(top.thread, top.member); pop() },
                 )
             }
@@ -323,9 +345,17 @@ class MainActivity : ComponentActivity() {
             }
             Nav.Search -> {
                 var results by remember { mutableStateOf(emptyList<SearchItem>()) }
+                var searchJob by remember { mutableStateOf<Job?>(null) }
                 SearchScreen(
                     results, onBack = pop,
-                    onQuery = { query -> scope.launch { results = client.search(query).map { SearchItem(it.messageId, it.threadId, it.title, it.body, shortTime(it.time)) } } },
+                    onQuery = { query ->
+                        searchJob?.cancel()
+                        searchJob = scope.launch {
+                            results = runCatching {
+                                client.search(query).map { SearchItem(it.messageId, it.threadId, it.title, it.body, shortTime(it.time)) }
+                            }.getOrDefault(emptyList())
+                        }
+                    },
                     onOpen = { push(Nav.Chat(it)) },
                 )
             }
@@ -351,7 +381,12 @@ class MainActivity : ComponentActivity() {
                     contacts.map { ContactItem(it.id, it.name, it.number) },
                     onBack = pop,
                     onNewGroup = { pop(); push(Nav.NewGroup) },
-                    onOpen = { id -> scope.launch { val thread = client.threadWith(id); pop(); push(Nav.Chat(thread)) } },
+                    onOpen = { id ->
+                        scope.launch {
+                            val thread = runCatching { client.threadWith(id) }.getOrNull() ?: return@launch
+                            pop(); push(Nav.Chat(thread))
+                        }
+                    },
                 )
             }
             is Nav.Settings -> SettingsPages(client, top.page, settings, onBack = pop, onOpen = { push(Nav.Settings(it)) }, onChecks = { push(Nav.Checks) }, onRelink = { push(Nav.Relink) }, onMakeMain = { push(Nav.MakeMain) })
@@ -366,12 +401,12 @@ class MainActivity : ComponentActivity() {
                     scope.launch {
                         error = client.becomeMainDevice()
                         busy = false
-                        if (error == null) restart()
+                        if (error == null) restart(client)
                     }
                 }
             }
             // Linking again is how history is fetched: Signal only offers the transfer to a device as it links.
-            Nav.Relink -> Linking(client, onBack = { client.cancelLinking(); pop() }, onLinked = ::restart)
+            Nav.Relink -> Linking(client, relink = true, onBack = { client.cancelLinking(); pop() }, onLinked = { scope.launch { restart(client) } })
             Nav.Checks -> Checks(onBack = pop)
         }
     }
@@ -392,9 +427,13 @@ class MainActivity : ComponentActivity() {
         thread?.let { lastThread[id] = it }
         if (messages.isNotEmpty()) lastMessages[id] = messages
         val typing by client.typing.collectAsState()
-        val scope = rememberCoroutineScope()
-        // Opening a conversation, or receiving into the open one, marks it read.
-        LaunchedEffect(id, messages.size) { client.markRead(id) }
+        // Opening a conversation, or receiving into the open one (regardless of history depth), marks it read.
+        val latestId = messages.lastOrNull()?.id
+        val unread = thread?.unread ?: 0
+        LaunchedEffect(id) { runCatching { client.markRead(id) } }
+        LaunchedEffect(id, latestId, unread) {
+            if (unread > 0) runCatching { client.markRead(id) }
+        }
         val current = thread ?: return
         val label = when {
             id in typing -> "typing…"
@@ -446,8 +485,16 @@ class MainActivity : ComponentActivity() {
                     file == null -> Unit
                     path == null -> client.download(attachmentId)
                     file.kind == AttachmentKind.Photo -> onPhoto(path)
-                    file.kind == AttachmentKind.Voice -> player.toggle(attachmentId, path)
-                    else -> openFile(this, path, file.contentType)
+                    file.kind == AttachmentKind.Voice -> player.toggle(lifecycleScope, attachmentId, path, client::readAttachmentBytes)
+                    else -> lifecycleScope.launch {
+                        val ephemeral = path.endsWith(".stla")
+                        val target = if (ephemeral) {
+                            withContext(Dispatchers.IO) { client.materializeAttachmentTemp(path, file.name) }
+                        } else {
+                            File(path)
+                        }
+                        if (target != null) launchFileViewer(this@MainActivity, target, file.contentType, ephemeral)
+                    }
                 }
             },
             onAttach = {
@@ -461,8 +508,9 @@ class MainActivity : ComponentActivity() {
             },
             onRecordCancel = recorder::cancel,
             onCall = if (!current.isGroup && !current.isSelf) { { withMicrophone { ConnectionService.start(this); client.startCall(id) } } } else null,
+            conversationKey = id,
             onRecordSend = {
-                recorder.finish()?.let { file -> scope.launch { client.sendFile(id, file.path, "audio/aac", null, voiceNote = true) } }
+                recorder.finish()?.let { file -> client.enqueueFile(id, file.path, "audio/aac", null, voiceNote = true) }
             },
             showSenders = current.isGroup,
             largeText = settings.largeText,
@@ -475,7 +523,7 @@ class MainActivity : ComponentActivity() {
             onRetry = { messageId -> client.retry(messageId, id) },
             onTyping = { started -> client.typing(id, started) },
             onSend = { text ->
-                if (editing != null) client.edit(editing, text) else scope.launch { client.send(id, text, replyTo) }
+                if (editing != null) client.edit(editing, text) else client.enqueueText(id, text, replyTo)
                 onReplyDone()
                 onEditDone()
             },
@@ -513,15 +561,21 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun MessagePage(client: SignalClient, nav: Nav.Message, settings: Settings, onBack: () -> Unit, onReply: () -> Unit, onEdit: () -> Unit) {
-        val thread by remember(nav.thread) { client.thread(nav.thread) }.collectAsState(null)
-        val messages by remember(nav.thread) { client.messages(nav.thread) }.collectAsState(emptyList())
-        val message = messages.firstOrNull { it.id == nav.message }
+        var loaded by remember(nav.message) { mutableStateOf(false) }
+        var message by remember(nav.message) { mutableStateOf<com.kongeskog.still.bridge.ChatMessage?>(null) }
+        LaunchedEffect(nav.message) {
+            client.message(nav.message).collect {
+                message = it
+                loaded = true
+            }
+        }
+        val current = message
         // Deleted while open, or not loaded yet: nothing to act on.
-        if (message == null) {
-            if (messages.isNotEmpty()) LaunchedEffect(Unit) { onBack() }
+        if (current == null) {
+            if (loaded) LaunchedEffect(Unit) { onBack() }
             return
         }
-        val status = when (message.status) {
+        val status = when (current.status) {
             MessageStatus.Sending -> "Sending"
             MessageStatus.Sent -> "Sent"
             MessageStatus.Delivered -> "Delivered"
@@ -530,22 +584,22 @@ class MainActivity : ComponentActivity() {
         }
         MessageScreen(
             MessageActionsUi(
-                body = message.body.ifEmpty { message.attachments.firstOrNull()?.name.orEmpty() }, sent = fullTime(message.sentAt), status = status.takeIf { message.outgoing },
-                own = message.outgoing,
+                body = current.body.ifEmpty { current.attachments.firstOrNull()?.name.orEmpty() }, sent = fullTime(current.sentAt), status = status.takeIf { current.outgoing },
+                own = current.outgoing,
                 // Signal accepts edits for a day after sending.
-                canEdit = message.outgoing && message.body.isNotEmpty() && message.attachments.isEmpty() && message.status != MessageStatus.Failed &&
-                    System.currentTimeMillis() - message.sentAt < DateUtils.DAY_IN_MILLIS,
+                canEdit = current.outgoing && current.body.isNotEmpty() && current.attachments.isEmpty() && current.status != MessageStatus.Failed &&
+                    System.currentTimeMillis() - current.sentAt < DateUtils.DAY_IN_MILLIS,
             ),
             onBack = onBack,
-            onReact = { emoji -> client.react(message.id, emoji); onBack() },
+            onReact = { emoji -> client.react(current.id, emoji); onBack() },
             onReply = onReply,
             onEdit = onEdit,
             onCopy = {
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Message", message.body))
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Message", current.body))
                 onBack()
             },
-            onDeleteForMe = { client.deleteForMe(message.id); onBack() },
-            onDeleteForEveryone = { client.deleteForEveryone(message.id); onBack() },
+            onDeleteForMe = { client.deleteForMe(current.id); onBack() },
+            onDeleteForEveryone = { client.deleteForEveryone(current.id); onBack() },
         )
     }
 
@@ -629,17 +683,13 @@ class MainActivity : ComponentActivity() {
         SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(time)) + ", " + android.text.format.DateFormat.getTimeFormat(this).format(Date(time))
 
     /**
-     * Starts Still afresh. After linking again the running connection still belongs to the
-     * old device; a new process is the simplest way to be sure nothing of it is left.
+     * Tears down the running connection and relaunches Still on a clean activity stack so
+     * a newly linked or promoted device starts with a fresh Rust core, RingRTC manager, and service.
      */
-    private fun restart() {
-        val intent = PendingIntent.getActivity(
-            this, 1, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
-            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        getSystemService(AlarmManager::class.java).set(AlarmManager.RTC, System.currentTimeMillis() + 800, intent)
-        finishAndRemoveTask()
-        Runtime.getRuntime().exit(0)
+    private suspend fun restart(client: SignalClient) {
+        stopService(Intent(this, ConnectionService::class.java))
+        withContext(Dispatchers.IO) { client.shutdown() }
+        startActivity(Intent.makeRestartActivityTask(componentName))
     }
 
     /** Time of day for today, in the system's 12- or 24-hour style; otherwise day and month. */
@@ -648,19 +698,27 @@ class MainActivity : ComponentActivity() {
         else SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(time))
 
     @Composable
-    private fun Linking(client: SignalClient, onBack: () -> Unit, onLinked: (() -> Unit)? = null) {
+    private fun Linking(client: SignalClient, relink: Boolean = false, onBack: () -> Unit, onLinked: (() -> Unit)? = null) {
+        var armed by remember { mutableStateOf(!relink) }
         // Linking belongs to the client, not this screen, so Back does not cancel it.
-        LaunchedEffect(Unit) { client.startLinking() }
+        LaunchedEffect(Unit) {
+            if (relink) {
+                client.restartLinking()
+                armed = true
+            } else {
+                client.startLinking()
+            }
+        }
         val link by client.linkState.collectAsState()
-        if (onLinked != null && link == LinkState.Linked) LaunchedEffect(Unit) { onLinked() }
+        if (armed && onLinked != null && link == LinkState.Linked) LaunchedEffect(Unit) { onLinked() }
         val state = when (val it = link) {
             null, LinkState.Connecting -> LinkUi.Connecting
             is LinkState.ShowCode -> LinkUi.Code(it.url)
-            LinkState.Registering, LinkState.Linked -> LinkUi.Registering // the account flow switches screens
+            LinkState.Registering, LinkState.Linked -> if (armed) LinkUi.Registering else LinkUi.Connecting
             is LinkState.Failed -> LinkUi.Failed(it.reason)
         }
         BackHandler(onBack = onBack)
-        LinkScreen(state, onBack, onRetry = { client.cancelLinking(); client.startLinking() })
+        LinkScreen(state, onBack, onRetry = { client.restartLinking() })
     }
 
     @Composable
@@ -674,7 +732,7 @@ class MainActivity : ComponentActivity() {
             running = true
             scope.launch {
                 withContext(Dispatchers.IO) {
-                    Spike.run { step -> runOnUiThread { lines += CheckLine(step.name, step.ok, step.detail) } }
+                    Spike.run(applicationContext) { step -> runOnUiThread { lines += CheckLine(step.name, step.ok, step.detail) } }
                 }
                 running = false
             }

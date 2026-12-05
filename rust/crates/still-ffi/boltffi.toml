@@ -1,0 +1,45 @@
+experimental = []
+
+[cargo]
+global_args = []
+
+[cargo.command_args]
+
+[package]
+name = "still_ffi"
+
+[targets.apple]
+enabled = false
+
+[targets.wasm]
+enabled = false
+
+[targets.android]
+enabled = true
+architectures = ["arm64", "x86_64"]
+output = "dist/android"
+min_sdk = 31
+
+[targets.android.kotlin]
+package = "com.kongeskog.still.bridge.rust"
+output = "../../../signal-bridge/src/main/rust-gen"
+api_style = "top_level"
+error_style = "throwing"
+factory_style = "constructors"
+
+[targets.android.kotlin.desktop_pack]
+enabled = false
+
+[targets.android.kotlin.type_mappings]
+
+[targets.android.header]
+
+[targets.android.pack]
+output = "../../../signal-bridge/src/main/jniLibs"
+
+[targets.android.link]
+extra_args = ["-Wl,-z,max-page-size=16384", "-lc++_static", "-lc++abi", "-Wl,--exclude-libs,ALL"]
+export_c_symbols = true
+
+[targets.android.debug_symbols]
+enabled = false

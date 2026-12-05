@@ -2,14 +2,16 @@ package com.kongeskog.still.bridge
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.os.PowerManager
 import android.util.Log
-import com.kongeskog.still.bridge.db.StillDatabase
-import org.signal.core.models.ServiceId.ACI
-import org.signal.libsignal.protocol.IdentityKey
-import org.signal.network.api.CallingApi
+import com.kongeskog.still.bridge.rust.FfiCallHangupKind
+import com.kongeskog.still.bridge.rust.FfiIncomingCall
+import com.kongeskog.still.bridge.rust.StillCore
 import org.signal.ringrtc.AudioConfig
 import org.signal.ringrtc.CallId
 import org.signal.ringrtc.CallManager
@@ -23,14 +25,7 @@ import org.webrtc.CapturerObserver
 import org.webrtc.EglBase
 import org.webrtc.PeerConnection
 import org.webrtc.VideoSink
-import org.whispersystems.signalservice.api.messages.calls.AnswerMessage
-import org.whispersystems.signalservice.api.messages.calls.BusyMessage
-import org.whispersystems.signalservice.api.messages.calls.HangupMessage
-import org.whispersystems.signalservice.api.messages.calls.IceUpdateMessage
-import org.whispersystems.signalservice.api.messages.calls.OfferMessage
-import org.whispersystems.signalservice.api.messages.calls.SignalServiceCallMessage
-import org.whispersystems.signalservice.api.push.SignalServiceAddress
-import org.whispersystems.signalservice.internal.push.CallMessage
+import java.security.SecureRandom
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -48,32 +43,47 @@ data class CallState(
 )
 
 /**
- * One-to-one voice calls on Signal's own calling engine, RingRTC. The engine does the media
- * and decides what to say to the other side; this class carries its messages over the
- * Signal connection, rings, and routes audio. No video, no group calls.
+ * One-to-one voice calls on Signal's calling engine, RingRTC.
  *
- * After Signal-Android `SignalCallManager` and its `*CallActionProcessor` classes.
+ * RingRTC handles WebRTC media on Android while all Signal signaling encryption, TURN server
+ * discovery, and identity-key lookup run inside Rust [StillCore]. No video, no group calls.
  */
 internal class Calls(
     private val context: Context,
-    private val deps: SignalDependencies,
-    private val db: StillDatabase,
-    private val store: AccountStore,
-    private val power: Power,
-    private val sealed: (String) -> org.signal.network.crypto.SealedSenderAccess?,
+    private val core: StillCore,
+    private val selfAci: String,
+    private val selfDeviceId: Int,
     private val onState: (CallState) -> Unit,
 ) : CallManager.Observer {
 
-    private class Peer(val aci: ACI, val threadId: Long, val name: String, var callId: CallId) : Remote {
+    private class Peer(val aci: String, val threadId: Long, val name: String, var callId: CallId) : Remote {
         override fun recipientEquals(other: Remote): Boolean = other is Peer && other.aci == aci
     }
 
-    // The engine is not thread-safe; everything that touches it runs here.
+    // RingRTC is not thread-safe; everything that touches it runs on this single thread.
     private val executor = Executors.newSingleThreadExecutor { Thread(it, "still-call").apply { isDaemon = true } }
+    // Ordered signaling sender so ICE candidates / hangup cannot overtake Offer/Answer.
+    private val signalingExecutor = Executors.newSingleThreadExecutor { Thread(it, "still-call-sig").apply { isDaemon = true } }
+    // Dedicated IO worker for TURN server fetches so `executor` never stalls for 20 s.
+    private val ioExecutor = Executors.newSingleThreadExecutor { Thread(it, "still-call-io").apply { isDaemon = true } }
+
     private val audio = context.getSystemService(AudioManager::class.java)
+    private val callWakeLock = context.getSystemService(PowerManager::class.java)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "still:call")
+        .apply { setReferenceCounted(false) }
+    private val audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build(),
+        )
+        .setOnAudioFocusChangeListener { }
+        .build()
+
     private val manager: CallManager? = try {
         CallManager.initialize(context, EngineLog, emptyMap())
-        CallManager.createCallManager(this)?.also { it.setSelfUuid(deps.credentials.aci.rawUuid) }
+        CallManager.createCallManager(this)?.also { it.setSelfUuid(UUID.fromString(selfAci)) }
     } catch (t: Throwable) {
         Log.w(TAG, "Calling engine unavailable: ${t.javaClass.simpleName}")
         null
@@ -96,81 +106,111 @@ internal class Calls(
         }
     }
 
-    private fun peerFor(aci: ACI, callId: Long): Peer? {
-        val dao = db.chats()
-        val recipient = dao.recipientByAci(aci.toString()) ?: return null
-        val thread = dao.threadByRecipient(recipient.id) ?: return null
-        if (thread.blocked) return null
-        return Peer(aci, thread.id, recipient.name ?: recipient.profileName ?: recipient.e164 ?: "Unknown", CallId(callId))
+    private fun peerFor(aci: String, callId: Long): Peer? {
+        val info = core.callPeerForAci(aci) ?: return null
+        if (info.blocked) return null
+        return Peer(info.aci, info.threadId, info.name, CallId(callId))
     }
 
-    /** The raw 32-byte public keys the engine mixes into the call's encryption. */
-    private fun keys(aci: ACI): Pair<ByteArray, ByteArray>? {
-        val theirs = db.sessions().identity(0, aci.toString())?.identityKey?.let(::IdentityKey) ?: return null
-        val ours = store.identity(0)?.publicKey ?: return null
-        return theirs.publicKey.publicKeyBytes to ours.publicKey.publicKeyBytes
-    }
-
-    /** Signalling from the other side, as it comes off the Signal connection. */
-    fun received(senderAci: String, senderDevice: Int, message: CallMessage, ageSeconds: Long) = run("Call signalling") { engine ->
-        val aci = ACI.parseOrNull(senderAci) ?: return@run
-        message.offer?.let { offer ->
-            val id = offer.id ?: return@let
-            val remote = peerFor(aci, id) ?: return@let
-            val (theirs, ours) = keys(aci) ?: return@let
-            val type = if (offer.type == CallMessage.Offer.Type.OFFER_VIDEO_CALL) CallManager.CallMediaType.VIDEO_CALL else CallManager.CallMediaType.AUDIO_CALL
-            if (peer == null) peer = remote
-            engine.receivedOffer(remote.callId, remote, senderDevice, offer.opaque?.toByteArray() ?: return@let, ageSeconds, type, deps.credentials.deviceId, theirs, ours)
+    /** Signalling decoded by Rust `still-core` from an incoming Signal `CallMessage`. */
+    fun received(call: FfiIncomingCall) = run("Call signalling") { engine ->
+        val aci = call.senderAci
+        val senderDevice = call.senderDeviceId
+        call.offer?.let { offer ->
+            val remote = peerFor(aci, offer.callId) ?: return@let
+            val keys = core.callIdentityKeys(aci) ?: return@let
+            val type = if (offer.video) CallManager.CallMediaType.VIDEO_CALL else CallManager.CallMediaType.AUDIO_CALL
+            val wasIdle = peer == null
+            if (wasIdle) peer = remote
+            try {
+                engine.receivedOffer(
+                    remote.callId, remote, senderDevice, offer.opaque, call.ageSeconds, type,
+                    selfDeviceId, keys.remotePublicKey32, keys.localPublicKey32,
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "Receiving call offer failed: ${t.javaClass.simpleName}")
+                if (wasIdle && peer === remote) peer = null
+                return@let
+            }
         }
         val current = peer?.takeIf { it.aci == aci }
-        message.answer?.let { answer ->
+        call.answer?.let { answer ->
             val remote = current ?: return@let
-            val (theirs, ours) = keys(aci) ?: return@let
-            engine.receivedAnswer(CallId(answer.id ?: return@let), remote, senderDevice, answer.opaque?.toByteArray() ?: return@let, theirs, ours)
+            val keys = core.callIdentityKeys(aci) ?: return@let
+            engine.receivedAnswer(
+                CallId(answer.callId), remote, senderDevice, answer.opaque,
+                keys.remotePublicKey32, keys.localPublicKey32,
+            )
         }
-        if (message.iceUpdate.isNotEmpty()) {
-            val remote = current ?: peerFor(aci, message.iceUpdate.first().id ?: 0)
-            val id = message.iceUpdate.first().id
-            if (remote != null && id != null) engine.receivedIceCandidates(CallId(id), remote, senderDevice, message.iceUpdate.mapNotNull { it.opaque?.toByteArray() })
-        }
-        message.hangup?.let { hangup ->
-            val remote = current ?: peerFor(aci, hangup.id ?: 0) ?: return@let
-            val type = when (hangup.type) {
-                CallMessage.Hangup.Type.HANGUP_ACCEPTED -> CallManager.HangupType.ACCEPTED
-                CallMessage.Hangup.Type.HANGUP_DECLINED -> CallManager.HangupType.DECLINED
-                CallMessage.Hangup.Type.HANGUP_BUSY -> CallManager.HangupType.BUSY
-                CallMessage.Hangup.Type.HANGUP_NEED_PERMISSION -> CallManager.HangupType.NEED_PERMISSION
-                else -> CallManager.HangupType.NORMAL
+        if (call.iceUpdates.isNotEmpty()) {
+            val id = call.iceUpdates.first().callId
+            val remote = current ?: peerFor(aci, id)
+            if (remote != null) {
+                engine.receivedIceCandidates(CallId(id), remote, senderDevice, call.iceUpdates.map { it.opaque })
             }
-            engine.receivedHangup(CallId(hangup.id ?: return@let), remote, senderDevice, type, hangup.deviceId ?: 0)
         }
-        message.busy?.let { busy -> current?.let { engine.receivedBusy(CallId(busy.id ?: return@let), it, senderDevice) } }
+        call.hangup?.let { hangup ->
+            val remote = current ?: peerFor(aci, hangup.callId) ?: return@let
+            val type = when (hangup.kind) {
+                FfiCallHangupKind.ACCEPTED -> CallManager.HangupType.ACCEPTED
+                FfiCallHangupKind.DECLINED -> CallManager.HangupType.DECLINED
+                FfiCallHangupKind.BUSY -> CallManager.HangupType.BUSY
+                FfiCallHangupKind.NEED_PERMISSION -> CallManager.HangupType.NEED_PERMISSION
+                FfiCallHangupKind.NORMAL -> CallManager.HangupType.NORMAL
+            }
+            engine.receivedHangup(CallId(hangup.callId), remote, senderDevice, type, hangup.deviceId)
+        }
+        call.busyCallId?.let { busyId ->
+            current?.let { engine.receivedBusy(CallId(busyId), it, senderDevice) }
+        }
     }
 
     /** Starts a voice call to the person a conversation is with. */
-    fun start(threadId: Long) = run("Starting a call") { engine ->
-        if (peer != null) return@run
-        val dao = db.chats()
-        val recipient = dao.thread(threadId)?.recipientId?.let(dao::recipient) ?: return@run
-        val aci = ACI.parseOrNull(recipient.aci) ?: return@run
-        if (aci == deps.credentials.aci) return@run
-        val remote = Peer(aci, threadId, recipient.name ?: recipient.profileName ?: recipient.e164 ?: "Unknown", CallId(java.security.SecureRandom().nextLong()))
+    fun start(threadId: Long) = executor.execute {
+        val engine = manager ?: return@execute
+        if (peer != null) return@execute
+        val info = try { core.callPeerForThread(threadId) } catch (_: Throwable) { null } ?: return@execute
+        if (info.aci == selfAci || info.blocked) return@execute
+        val remote = Peer(info.aci, threadId, info.name, CallId(SecureRandom().nextLong()))
         peer = remote
+        configureCallAudio(speaker = false)
         update { CallState(CallPhase.Calling, threadId, remote.name) }
-        engine.call(remote, CallManager.CallMediaType.AUDIO_CALL, deps.credentials.deviceId)
+        try {
+            engine.call(remote, CallManager.CallMediaType.AUDIO_CALL, selfDeviceId)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Starting a call failed: ${t.javaClass.simpleName}")
+            ended()
+        }
     }
 
-    fun accept() = run("Answering") { engine ->
-        val remote = peer ?: return@run
+    fun accept() = executor.execute {
+        val engine = manager ?: run { ended(); return@execute }
+        val remote = peer ?: return@execute
         stopRinging()
+        configureCallAudio(speaker = state.speaker)
         update { it.copy(phase = CallPhase.Connecting) }
-        engine.acceptCall(remote.callId)
+        try {
+            engine.acceptCall(remote.callId)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Answering failed: ${t.javaClass.simpleName}")
+            ended()
+        }
     }
 
     /** Declines a ringing call or ends the one in progress. */
-    fun hangUp() = run("Hanging up") { engine ->
-        if (peer == null) return@run
-        engine.hangup()
+    fun hangUp() = executor.execute {
+        val engine = manager
+        if (peer == null && state.phase == CallPhase.Idle) return@execute
+        if (engine == null) {
+            ended()
+            return@execute
+        }
+        try {
+            engine.hangup()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Hanging up failed: ${t.javaClass.simpleName}")
+            ended()
+        }
     }
 
     fun setMuted(muted: Boolean) = run("Muting") { engine ->
@@ -179,32 +219,90 @@ internal class Calls(
     }
 
     fun setSpeaker(on: Boolean) = executor.execute {
-        @Suppress("DEPRECATION")
-        audio.isSpeakerphoneOn = on
+        applySpeakerRouting(on)
         update { it.copy(speaker = on) }
     }
 
-    // What the engine asks of us
+    fun close() = executor.execute {
+        if (peer != null || state.phase != CallPhase.Idle) {
+            try { manager?.hangup() } catch (_: Throwable) { }
+            ended()
+        }
+        try { manager?.close() } catch (_: Throwable) { }
+        signalingExecutor.shutdown()
+        ioExecutor.shutdown()
+    }
+
+    private fun configureCallAudio(speaker: Boolean) {
+        audio.requestAudioFocus(audioFocusRequest)
+        audio.mode = AudioManager.MODE_IN_COMMUNICATION
+        applySpeakerRouting(speaker)
+    }
+
+    private fun applySpeakerRouting(speaker: Boolean) {
+        try {
+            if (speaker) {
+                val device = audio.availableCommunicationDevices
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                if (device != null) {
+                    audio.setCommunicationDevice(device)
+                } else {
+                    @Suppress("DEPRECATION")
+                    audio.isSpeakerphoneOn = true
+                }
+            } else {
+                audio.clearCommunicationDevice()
+                @Suppress("DEPRECATION")
+                audio.isSpeakerphoneOn = false
+            }
+        } catch (_: Throwable) {
+            @Suppress("DEPRECATION")
+            audio.isSpeakerphoneOn = speaker
+        }
+    }
+
+    // RingRTC CallManager.Observer callbacks
 
     override fun onStartCall(remote: Remote?, callId: CallId, isOutgoing: Boolean?, mediaType: CallManager.CallMediaType?) {
         val current = remote as? Peer ?: return
         executor.execute {
             current.callId = callId
             peer = current
-            power.hold(2 * 3600_000L)
-            try {
-                val servers = deps.callingApi.getTurnServerInfo().successOrThrow().flatMap { info ->
-                    info.urlsWithIps.orEmpty().map { PeerConnection.IceServer.builder(it).setUsername(info.username).setPassword(info.password).setHostname(info.hostname).createIceServer() } +
-                        info.urls.orEmpty().map { PeerConnection.IceServer.builder(it).setUsername(info.username).setPassword(info.password).createIceServer() }
+            callWakeLock.acquire(2 * 3600_000L)
+            ioExecutor.execute {
+                val servers = try {
+                    core.fetchTurnServers().flatMap { info ->
+                        info.urlsWithIps.map { url ->
+                            PeerConnection.IceServer.builder(url).apply {
+                                info.username?.let(::setUsername)
+                                info.password?.let(::setPassword)
+                                info.hostname?.let(::setHostname)
+                            }.createIceServer()
+                        } + info.urls.map { url ->
+                            PeerConnection.IceServer.builder(url).apply {
+                                info.username?.let(::setUsername)
+                                info.password?.let(::setPassword)
+                            }.createIceServer()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "TURN server lookup failed: ${t.javaClass.simpleName}")
+                    emptyList()
                 }
-                manager?.proceed(
-                    callId, context, egl ?: throw IllegalStateException("No graphics context"), AudioConfig(), VideoConfig(), NoVideo, NoVideo, NoCamera, servers,
-                    false, CallManager.DataMode.NORMAL, null, 0.toByte(), false, null,
-                )
-            } catch (t: Throwable) {
-                Log.w(TAG, "Could not set up the call: ${t.javaClass.simpleName}")
-                try { manager?.drop(callId) } catch (e: Throwable) { }
-                ended()
+                executor.execute {
+                    if (peer?.callId != callId) return@execute
+                    try {
+                        manager?.proceed(
+                            callId, context, egl ?: throw IllegalStateException("No graphics context"),
+                            AudioConfig(), VideoConfig(), NoVideo, NoVideo, NoCamera, servers,
+                            false, CallManager.DataMode.NORMAL, null, 0.toByte(), false, null,
+                        )
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Could not set up the call: ${t.javaClass.simpleName}")
+                        try { manager?.drop(callId) } catch (_: Throwable) { }
+                        ended()
+                    }
+                }
             }
         }
     }
@@ -222,8 +320,8 @@ internal class Calls(
                 CallManager.CallEvent.REMOTE_RINGING -> update { it.copy(phase = CallPhase.Ringing) }
                 CallManager.CallEvent.LOCAL_CONNECTED, CallManager.CallEvent.REMOTE_CONNECTED -> {
                     stopRinging()
-                    audio.mode = AudioManager.MODE_IN_COMMUNICATION
-                    try { manager?.setAudioEnable(!state.muted) } catch (t: Throwable) { }
+                    configureCallAudio(speaker = state.speaker)
+                    try { manager?.setAudioEnable(!state.muted) } catch (_: Throwable) { }
                     if (state.connectedAt == null) update { it.copy(phase = CallPhase.Active, connectedAt = System.currentTimeMillis()) }
                 }
                 else -> Unit
@@ -234,7 +332,6 @@ internal class Calls(
     override fun onCallEnded(remote: Remote?, reason: CallManager.CallEndReason, summary: CallSummary) {
         Log.i(TAG, "Call ended: ${reason.name}")
         executor.execute {
-            // An offer that arrives during a call ends at once as "busy"; that must not end the real call.
             if (remote is Peer && peer != null && remote !== peer && remote.callId != peer?.callId) return@execute
             ended()
         }
@@ -243,10 +340,10 @@ internal class Calls(
     private fun ended() {
         stopRinging()
         Notifier.cancelCall(context)
-        @Suppress("DEPRECATION")
-        audio.isSpeakerphoneOn = false
+        applySpeakerRouting(false)
         audio.mode = AudioManager.MODE_NORMAL
-        power.release()
+        audio.abandonAudioFocusRequest(audioFocusRequest)
+        if (callWakeLock.isHeld) callWakeLock.release()
         peer = null
         update { CallState() }
     }
@@ -256,46 +353,49 @@ internal class Calls(
     override fun onAudioLevels(remote: Remote?, captured: Int, received: Int) = Unit
     override fun onLowBandwidthForVideo(remote: Remote?, recovered: Boolean) = Unit
 
-    private fun send(callId: CallId, remote: Remote?, message: SignalServiceCallMessage) {
+    private fun sendAsync(callId: CallId, remote: Remote?, deliver: (Peer) -> Boolean) {
         val current = remote as? Peer ?: return
-        // Off the engine's thread: sending waits on the network.
-        Thread {
+        signalingExecutor.execute {
             val ok = try {
-                deps.messageSender.sendCallMessage(SignalServiceAddress(current.aci), sealed(current.aci.toString()), message).isSuccess
+                deliver(current)
             } catch (t: Throwable) {
                 Log.w(TAG, "Call signalling not sent: ${t.javaClass.simpleName}")
                 false
             }
             run("Reporting a send") { if (ok) it.messageSent(callId) else it.messageSendFailure(callId) }
-        }.start()
+        }
     }
 
     private fun target(device: Int?, broadcast: Boolean?): Int? = if (broadcast == true) null else device
 
     override fun onSendOffer(callId: CallId, remote: Remote?, device: Int?, broadcast: Boolean?, opaque: ByteArray, mediaType: CallManager.CallMediaType?) {
-        val type = if (mediaType == CallManager.CallMediaType.VIDEO_CALL) OfferMessage.Type.VIDEO_CALL else OfferMessage.Type.AUDIO_CALL
-        send(callId, remote, SignalServiceCallMessage.forOffer(OfferMessage(callId.longValue(), type, opaque), target(device, broadcast)))
+        val video = mediaType == CallManager.CallMediaType.VIDEO_CALL
+        sendAsync(callId, remote) { core.sendCallOffer(it.aci, callId.longValue(), video, opaque, target(device, broadcast)) }
     }
 
-    override fun onSendAnswer(callId: CallId, remote: Remote?, device: Int?, broadcast: Boolean?, opaque: ByteArray) =
-        send(callId, remote, SignalServiceCallMessage.forAnswer(AnswerMessage(callId.longValue(), opaque), target(device, broadcast)))
+    override fun onSendAnswer(callId: CallId, remote: Remote?, device: Int?, broadcast: Boolean?, opaque: ByteArray) {
+        sendAsync(callId, remote) { core.sendCallAnswer(it.aci, callId.longValue(), opaque, target(device, broadcast)) }
+    }
 
-    override fun onSendIceCandidates(callId: CallId, remote: Remote?, device: Int?, broadcast: Boolean?, candidates: MutableList<ByteArray>) =
-        send(callId, remote, SignalServiceCallMessage.forIceUpdates(candidates.map { IceUpdateMessage(callId.longValue(), it) }, target(device, broadcast)))
+    override fun onSendIceCandidates(callId: CallId, remote: Remote?, device: Int?, broadcast: Boolean?, candidates: MutableList<ByteArray>) {
+        val copy = candidates.toList()
+        sendAsync(callId, remote) { core.sendCallIceUpdates(it.aci, callId.longValue(), copy, target(device, broadcast)) }
+    }
 
     override fun onSendHangup(callId: CallId, remote: Remote?, device: Int?, broadcast: Boolean?, type: CallManager.HangupType?, deviceId: Int?) {
         val kind = when (type) {
-            CallManager.HangupType.ACCEPTED -> HangupMessage.Type.ACCEPTED
-            CallManager.HangupType.DECLINED -> HangupMessage.Type.DECLINED
-            CallManager.HangupType.BUSY -> HangupMessage.Type.BUSY
-            CallManager.HangupType.NEED_PERMISSION -> HangupMessage.Type.NEED_PERMISSION
-            else -> HangupMessage.Type.NORMAL
+            CallManager.HangupType.ACCEPTED -> FfiCallHangupKind.ACCEPTED
+            CallManager.HangupType.DECLINED -> FfiCallHangupKind.DECLINED
+            CallManager.HangupType.BUSY -> FfiCallHangupKind.BUSY
+            CallManager.HangupType.NEED_PERMISSION -> FfiCallHangupKind.NEED_PERMISSION
+            else -> FfiCallHangupKind.NORMAL
         }
-        send(callId, remote, SignalServiceCallMessage.forHangup(HangupMessage(callId.longValue(), kind, deviceId ?: 0), target(device, broadcast)))
+        sendAsync(callId, remote) { core.sendCallHangup(it.aci, callId.longValue(), kind, deviceId ?: 0, target(device, broadcast)) }
     }
 
-    override fun onSendBusy(callId: CallId, remote: Remote?, device: Int?, broadcast: Boolean?) =
-        send(callId, remote, SignalServiceCallMessage.forBusy(BusyMessage(callId.longValue()), target(device, broadcast)))
+    override fun onSendBusy(callId: CallId, remote: Remote?, device: Int?, broadcast: Boolean?) {
+        sendAsync(callId, remote) { core.sendCallBusy(it.aci, callId.longValue(), target(device, broadcast)) }
+    }
 
     // Group calls and call links are not supported.
     override fun onSendCallMessage(recipient: UUID, message: ByteArray, urgency: CallManager.CallMessageUrgency) = Unit
@@ -319,7 +419,7 @@ internal class Calls(
     }
 
     private fun stopRinging() {
-        try { ringtone?.stop() } catch (t: Throwable) { }
+        try { ringtone?.stop() } catch (_: Throwable) { }
         ringtone = null
     }
 
@@ -333,7 +433,6 @@ internal class Calls(
         override fun setOrientation(orientation: Int?) = Unit
     }
 
-    /** The engine is chatty and its lines can carry identifiers; only its warnings are kept. */
     private object EngineLog : org.signal.ringrtc.Log.Logger {
         override fun v(tag: String?, message: String?, t: Throwable?) = Unit
         override fun d(tag: String?, message: String?, t: Throwable?) = Unit
