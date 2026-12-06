@@ -292,16 +292,24 @@ class MainActivity : ComponentActivity() {
 
         when (top) {
             Nav.Archived -> {
-                val threads by remember { client.threads(archived = true) }.collectAsState(emptyList())
+                val archivedThreads by remember { client.threads(archived = true) }.collectAsState(lastArchived)
+                if (archivedThreads != null) lastArchived = archivedThreads
+                val list = archivedThreads ?: return
+                val archivedItems = remember(list) {
+                    list.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
+                }
                 ConversationListScreen(
-                    threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) },
+                    archivedItems,
                     status = null, onOpen = { push(Nav.Chat(it)) }, onNew = {}, onSettings = {}, onBack = pop,
                 )
             }
             Nav.NewGroup -> {
-                val contacts by remember { client.contacts() }.collectAsState(emptyList())
+                val contacts by remember { client.contacts() }.collectAsState(lastContacts)
+                if (contacts != null) lastContacts = contacts
+                val list = contacts ?: return
+                val contactItems = remember(list) { list.map { ContactItem(it.id, it.name, it.number) } }
                 var busy by remember { mutableStateOf(false) }
-                NewGroupScreen(contacts.map { ContactItem(it.id, it.name, it.number) }, busy, onBack = pop) { name, members ->
+                NewGroupScreen(contactItems, busy, onBack = pop) { name, members ->
                     busy = true
                     scope.launch {
                         val thread = try {
@@ -334,6 +342,7 @@ class MainActivity : ComponentActivity() {
             }
             is Nav.Chat -> Conversation(
                 client, top.thread, settings,
+                initialThread = threads.firstOrNull { it.id == top.thread },
                 replyTo = reply?.takeIf { it.first == top.thread }?.second,
                 onReplyDone = { reply = null },
                 editing = editing?.takeIf { it.first == top.thread }?.second,
@@ -370,8 +379,11 @@ class MainActivity : ComponentActivity() {
                 )
             }
             is Nav.AddMember -> {
-                val contacts by remember { client.contacts() }.collectAsState(emptyList())
-                ContactsScreen(contacts.map { ContactItem(it.id, it.name, it.number) }, onBack = pop, title = getString(R.string.app_add_member)) { id ->
+                val contacts by remember { client.contacts() }.collectAsState(lastContacts)
+                if (contacts != null) lastContacts = contacts
+                val list = contacts ?: return
+                val contactItems = remember(list) { list.map { ContactItem(it.id, it.name, it.number) } }
+                ContactsScreen(contactItems, onBack = pop, title = getString(R.string.app_add_member)) { id ->
                     client.addMember(top.thread, id)
                     pop()
                 }
@@ -414,9 +426,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
             Nav.Contacts -> {
-                val contacts by remember { client.contacts() }.collectAsState(emptyList())
+                val contacts by remember { client.contacts() }.collectAsState(lastContacts)
+                if (contacts != null) lastContacts = contacts
+                val list = contacts ?: return
+                val contactItems = remember(list) { list.map { ContactItem(it.id, it.name, it.number) } }
                 ContactsScreen(
-                    contacts.map { ContactItem(it.id, it.name, it.number) },
+                    contactItems,
                     onBack = pop,
                     onNewGroup = { pop(); push(Nav.NewGroup) },
                     onOpen = { id ->
@@ -485,28 +500,32 @@ class MainActivity : ComponentActivity() {
 
     private val lastThread = HashMap<Long, com.kongeskog.still.bridge.ThreadSummary>()
     private val lastMessages = HashMap<Long, List<com.kongeskog.still.bridge.ChatMessage>>()
+    private var lastContacts: List<com.kongeskog.still.bridge.Contact>? = null
+    private var lastArchived: List<com.kongeskog.still.bridge.ThreadSummary>? = null
 
     @Composable
     private fun Conversation(
-        client: SignalClient, id: Long, settings: Settings, replyTo: Long?, onReplyDone: () -> Unit, editing: Long?, onEditDone: () -> Unit,
+        client: SignalClient, id: Long, settings: Settings,
+        initialThread: com.kongeskog.still.bridge.ThreadSummary? = null,
+        replyTo: Long?, onReplyDone: () -> Unit, editing: Long?, onEditDone: () -> Unit,
         onBack: () -> Unit, onDetails: () -> Unit, onMessage: (Long) -> Unit, onPhoto: (String) -> Unit,
     ) {
-        // Start from what was last shown for this conversation: no blank frame on the way in,
+        // Start from what was last shown for this conversation: single e-ink frame on the way in,
         // on the way back from another screen, or when loading earlier messages.
-        val thread by remember(id) { client.thread(id) }.collectAsState(lastThread[id])
+        val thread by remember(id) { client.thread(id) }.collectAsState(lastThread[id] ?: initialThread)
         var limit by remember(id) { mutableStateOf(PAGE) }
-        val messages by remember(id, limit) { client.messages(id, limit) }.collectAsState(lastMessages[id].orEmpty())
+        val loadedMessages by remember(id, limit) { client.messages(id, limit) }.collectAsState(lastMessages[id])
         thread?.let { lastThread[id] = it }
-        if (messages.isNotEmpty()) lastMessages[id] = messages
+        loadedMessages?.let { lastMessages[id] = it }
         val typing by client.typing.collectAsState()
-        // Opening a conversation, or receiving into the open one (regardless of history depth), marks it read.
+        val current = thread ?: return
+        val messages = loadedMessages ?: return
+        // Opening a conversation with unread messages, or receiving into the open one, marks it read.
         val latestId = messages.lastOrNull()?.id
-        val unread = thread?.unread ?: 0
-        LaunchedEffect(id) { runCatching { client.markRead(id) } }
+        val unread = current.unread
         LaunchedEffect(id, latestId, unread) {
             if (unread > 0) runCatching { client.markRead(id) }
         }
-        val current = thread ?: return
         val label = when {
             id in typing -> getString(R.string.app_typing)
             current.expireTimer > 0 -> getString(R.string.signal_timer, duration(current.expireTimer))
