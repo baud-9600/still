@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -67,7 +68,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mudita.mmd.components.divider.HorizontalDividerMMD
-import com.mudita.mmd.components.lazy.LazyColumnMMD
 import com.mudita.mmd.components.text.TextMMD
 import com.mudita.mmd.components.text_field.TextFieldDefaultsMMD
 import com.mudita.mmd.components.text_field.TextFieldMMD
@@ -96,7 +96,7 @@ fun ConversationListScreen(
             // A new account's first screen: say why it is empty and where to start.
             TextMMD(stringResource(R.string.no_conversations_yet_tap_to_write_to_som), Modifier.padding(16.dp), style = MaterialTheme.typography.bodyLarge)
         }
-        LazyColumnMMD(Modifier.fillMaxSize(), scrollStep = 0, isScrollbarVisible = false) {
+        LazyColumn(Modifier.fillMaxSize()) {
             items(threads.size, key = { threads[it].id }) { i ->
                 val thread = threads[i]
                 val unread = thread.unread > 0
@@ -210,8 +210,7 @@ fun ConversationScreen(
         if (messages.isEmpty()) {
             Spacer(Modifier.weight(1f).fillMaxWidth().then(tapToDismiss))
         } else {
-            // scrollStep = 0 makes the list follow the finger, as in Messages.
-            LazyColumnMMD(
+            LazyColumn(
                 modifier = Modifier.weight(1f).fillMaxWidth().then(tapToDismiss).onSizeChanged { size ->
                     // The keyboard takes height from the bottom; keep the newest text in view.
                     val lost = height - size.height
@@ -221,8 +220,6 @@ fun ConversationScreen(
                 state = list,
                 contentPadding = PaddingValues(12.dp, 12.dp),
                 verticalArrangement = Arrangement.spacedBy(0.dp, Alignment.Bottom),
-                scrollStep = 0,
-                isScrollbarVisible = false,
             ) {
                 if (onLoadEarlier != null) {
                     item(key = "earlier") {

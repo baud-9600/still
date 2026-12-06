@@ -20,8 +20,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.mudita.mmd.components.text.TextMMD
 import com.mudita.mmd.components.text_field.TextFieldMMD
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.ui.Modifier
-import com.mudita.mmd.components.lazy.LazyColumnMMD
 
 data class ContactItem(val id: Long, val name: String, val number: String?)
 
@@ -41,7 +41,7 @@ fun ContactsScreen(
             textStyle = MaterialTheme.typography.bodyLarge, singleLine = true,
             placeholder = { TextMMD(stringResource(R.string.search), style = MaterialTheme.typography.bodyLarge) },
         )
-        LazyColumnMMD(Modifier.fillMaxSize(), scrollStep = 0, isScrollbarVisible = false) {
+        LazyColumn(Modifier.fillMaxSize()) {
             if (onNewGroup != null && query.isBlank()) item(key = "group") { NavRow(stringResource(R.string.new_group), onClick = onNewGroup) }
             items(shown.size, key = { shown[it].id }) { i ->
                 val contact = shown[i]
@@ -63,7 +63,7 @@ fun NewGroupScreen(contacts: List<ContactItem>, busy: Boolean, onBack: () -> Uni
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
             placeholder = { TextMMD(stringResource(R.string.group_name), style = MaterialTheme.typography.bodyLarge) },
         )
-        LazyColumnMMD(Modifier.weight(1f).fillMaxWidth(), scrollStep = 0, isScrollbarVisible = false) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             items(contacts.size, key = { contacts[it].id }) { i ->
                 val contact = contacts[i]
                 ChoiceRow(contact.name, contact.id in picked) { picked = if (contact.id in picked) picked - contact.id else picked + contact.id }
@@ -101,7 +101,7 @@ fun DetailsScreen(
     var confirming by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
     Screen(state.title, onBack, state.label) {
-        LazyColumnMMD(Modifier.fillMaxSize(), scrollStep = 0, isScrollbarVisible = false) {
+        LazyColumn(Modifier.fillMaxSize()) {
             item {
                 if (state.isGroup && state.canEdit) NavRow(stringResource(R.string.group_name), state.title, onRename)
                 if (state.canEdit) NavRow(stringResource(R.string.disappearing_messages), state.timer, onTimer)
@@ -160,7 +160,7 @@ fun SearchScreen(results: List<SearchItem>, onBack: () -> Unit, onQuery: (String
             textStyle = MaterialTheme.typography.bodyLarge, singleLine = true,
             placeholder = { TextMMD(stringResource(R.string.search_messages), style = MaterialTheme.typography.bodyLarge) },
         )
-        LazyColumnMMD(Modifier.fillMaxSize(), scrollStep = 0, isScrollbarVisible = false) {
+        LazyColumn(Modifier.fillMaxSize()) {
             items(results.size, key = { results[it].messageId }) { i ->
                 val hit = results[i]
                 ListRow(hit.title, hit.body, onClick = { onOpen(hit.threadId) }) { TextMMD(hit.time, style = MaterialTheme.typography.bodySmall) }
