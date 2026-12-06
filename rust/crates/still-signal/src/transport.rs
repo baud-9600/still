@@ -35,7 +35,9 @@ use libsignal_net::env::constants::{CHAT_PROVISIONING_PATH, CHAT_WEBSOCKET_PATH}
 use libsignal_net::env::{Env, StaticIpOrder, UserAgent};
 use libsignal_net::infra::dns::DnsResolver;
 use libsignal_net::infra::host::Host;
-use libsignal_net::infra::route::{DirectOrProxyMode, DirectOrProxyProvider, RouteProviderExt as _};
+use libsignal_net::infra::route::{
+    DirectOrProxyMode, DirectOrProxyProvider, RouteProviderExt as _,
+};
 use libsignal_net::infra::ws::attested::AttestedConnection;
 use libsignal_net::infra::{
     AsHttpHeader as _, EnableDomainFronting, EnforceMinimumTls, OverrideNagleAlgorithm,
@@ -253,7 +255,8 @@ impl SignalTransport {
     pub async fn connect_unauthenticated_for_registration(
         &self,
         on_disconnect: oneshot::Sender<std::convert::Infallible>,
-    ) -> std::result::Result<libsignal_net_chat::api::Unauth<ChatConnection>, ChatConnectError> {
+    ) -> std::result::Result<libsignal_net_chat::api::Unauth<ChatConnection>, ChatConnectError>
+    {
         let chat_connect = &self.env.chat_domain_config.connect;
         let rx = self.network_change_tx.subscribe();
         let resources = ConnectionResources {
@@ -358,7 +361,15 @@ impl SignalTransport {
 
     /// Sends a keep-alive request over an open [`ChatConnection`].
     pub async fn send_keepalive(conn: &ChatConnection, timeout: Duration) -> Result<()> {
-        let reply = Self::ws_request(conn, Method::GET, "/v1/keepalive", HeaderMap::new(), None, timeout).await?;
+        let reply = Self::ws_request(
+            conn,
+            Method::GET,
+            "/v1/keepalive",
+            HeaderMap::new(),
+            None,
+            timeout,
+        )
+        .await?;
         reply.ensure_success("/v1/keepalive")?;
         Ok(())
     }
@@ -407,8 +418,16 @@ impl SignalTransport {
         body: Option<Bytes>,
         timeout: Duration,
     ) -> Result<HttpReply> {
-        self.https_request_bounded(host, method, path, extra_headers, body, timeout, 16 * 1024 * 1024)
-            .await
+        self.https_request_bounded(
+            host,
+            method,
+            path,
+            extra_headers,
+            body,
+            timeout,
+            16 * 1024 * 1024,
+        )
+        .await
     }
 
     /// Sends a direct TLS 1.3 HTTPS request pinned to Signal's root certificates, enforcing
@@ -469,7 +488,9 @@ impl SignalTransport {
                 .and_then(|s| s.parse::<usize>().ok())
                 && cl > max_bytes
             {
-                return Err(SignalError::Transport("https response exceeds limit".into()));
+                return Err(SignalError::Transport(
+                    "https response exceeds limit".into(),
+                ));
             }
             let limited = http_body_util::Limited::new(resp.into_body(), max_bytes);
             let body = limited

@@ -169,7 +169,11 @@ impl AttachmentManager {
             size: Some(encrypted.plaintext_len as u32),
             digest: Some(encrypted.digest.to_vec()),
             file_name: row.file_name.clone(),
-            flags: if row.voice_note { Some(VOICE_FLAG) } else { None },
+            flags: if row.voice_note {
+                Some(VOICE_FLAG)
+            } else {
+                None
+            },
             cdn_number: Some(uploaded.cdn_number),
             upload_timestamp: Some(uploaded.upload_timestamp_ms),
             client_uuid: Some(client_uuid.as_bytes().to_vec()),
@@ -228,8 +232,8 @@ impl AttachmentManager {
             return Ok(false);
         };
 
-        let wire = download_cdn_object(&self.transport, cdn_num, &remote_id, MAX_DOWNLOAD_SIZE)
-            .await?;
+        let wire =
+            download_cdn_object(&self.transport, cdn_num, &remote_id, MAX_DOWNLOAD_SIZE).await?;
         self.store_decrypted_download(row, &wire, key, digest, ptr.size.map(|s| s as usize))
     }
 

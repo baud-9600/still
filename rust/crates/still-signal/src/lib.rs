@@ -118,7 +118,9 @@ pub fn verify_crypto_and_net() -> Result<SignalSelfCheck> {
         .decrypt_blob(&cipher_blob)
         .map_err(|_| SignalError::Verification("zkgroup decrypt_blob failed"))?;
     if plain_blob.as_slice() != b"still-phase0" {
-        return Err(SignalError::Verification("zkgroup blob round-trip mismatch"));
+        return Err(SignalError::Verification(
+            "zkgroup blob round-trip mismatch",
+        ));
     }
     let _ = std::any::type_name::<libsignal_net_chat::ws::OverWs>();
     let chat_host = libsignal_net::env::PROD

@@ -105,7 +105,10 @@ impl StorageKey {
         self.hmac_label(&format!("Item_{}", BASE64.encode(raw_id)))
     }
 
-    pub fn derive_item_key_from_record_ikm(record_ikm: &[u8], raw_id: &[u8]) -> Zeroizing<[u8; 32]> {
+    pub fn derive_item_key_from_record_ikm(
+        record_ikm: &[u8],
+        raw_id: &[u8],
+    ) -> Zeroizing<[u8; 32]> {
         let mut info = Vec::with_capacity(37 + raw_id.len());
         info.extend_from_slice(b"20240801_SIGNAL_STORAGE_SERVICE_ITEM_");
         info.extend_from_slice(raw_id);
@@ -220,9 +223,7 @@ pub async fn read_storage_records(
         HeaderValue::from_static("application/x-protobuf"),
     );
 
-    let op = ReadOperation {
-        read_key: raw_keys,
-    };
+    let op = ReadOperation { read_key: raw_keys };
     let reply = transport
         .https_request(
             STORAGE_HTTP_HOST,
@@ -318,11 +319,8 @@ pub async fn fetch_profile_credential(
 
     let mut randomness = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut randomness);
-    let ctx = server_params.create_profile_key_credential_request_context(
-        randomness,
-        aci,
-        profile_key,
-    );
+    let ctx =
+        server_params.create_profile_key_credential_request_context(randomness, aci, profile_key);
     let req_hex = hex::encode(zkgroup::serialize(&ctx.get_request()));
 
     let path = format!(
@@ -391,7 +389,9 @@ pub fn parse_device_contacts_stream(data: &[u8]) -> Result<Vec<ContactDetails>> 
         let len = usize::try_from(len)
             .ok()
             .filter(|&n| n <= MAX_RECORD_LEN)
-            .ok_or(SignalError::InvalidEnvelope("contact record length out of range"))?;
+            .ok_or(SignalError::InvalidEnvelope(
+                "contact record length out of range",
+            ))?;
         if pos.saturating_add(len) > data.len() {
             return Err(SignalError::InvalidEnvelope("truncated contact record"));
         }
@@ -591,9 +591,9 @@ pub fn build_new_group(
         content: Some(gp::group_attribute_blob::Content::Title(title.to_owned())),
     };
     let timer_blob = gp::GroupAttributeBlob {
-        content: Some(gp::group_attribute_blob::Content::DisappearingMessagesDuration(
-            expire_timer_secs,
-        )),
+        content: Some(
+            gp::group_attribute_blob::Content::DisappearingMessagesDuration(expire_timer_secs),
+        ),
     };
 
     let mut full_members = Vec::with_capacity(1 + members.len());
@@ -708,17 +708,19 @@ pub fn build_add_members_actions(
             });
         } else {
             let uid_ct = zkgroup::serialize(&params.encrypt_service_id(cand.aci.into())).to_vec();
-            add_pending.push(gp::group_change::actions::AddMemberPendingProfileKeyAction {
-                added: Some(gp::MemberPendingProfileKey {
-                    member: Some(gp::Member {
-                        user_id: uid_ct,
-                        role: gp::member::Role::Default as i32,
-                        ..Default::default()
+            add_pending.push(
+                gp::group_change::actions::AddMemberPendingProfileKeyAction {
+                    added: Some(gp::MemberPendingProfileKey {
+                        member: Some(gp::Member {
+                            user_id: uid_ct,
+                            role: gp::member::Role::Default as i32,
+                            ..Default::default()
+                        }),
+                        added_by_user_id: self_enc.clone(),
+                        timestamp: now_ms,
                     }),
-                    added_by_user_id: self_enc.clone(),
-                    timestamp: now_ms,
-                }),
-            });
+                },
+            );
         }
     }
     Ok(gp::group_change::Actions {
@@ -806,12 +808,16 @@ pub async fn patch_group(
         .ensure_success("PATCH /v2/groups/")?;
 
     let resp = gp::GroupChangeResponse::decode(reply.body)?;
-    resp.group_change
-        .ok_or(SignalError::InvalidEnvelope("missing group_change in PATCH response"))
+    resp.group_change.ok_or(SignalError::InvalidEnvelope(
+        "missing group_change in PATCH response",
+    ))
 }
 
 /// Decrypts a Signal `Group` protobuf using the 32-byte `GroupMasterKey`.
-pub fn decrypt_group_proto(group_master_key: [u8; 32], group: &Group) -> Result<DecryptedGroupState> {
+pub fn decrypt_group_proto(
+    group_master_key: [u8; 32],
+    group: &Group,
+) -> Result<DecryptedGroupState> {
     let params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(group_master_key));
 
     let title = if group.title.is_empty() {
@@ -822,7 +828,9 @@ pub fn decrypt_group_proto(group_master_key: [u8; 32], group: &Group) -> Result<
             .ok()
             .and_then(|blob| gp::GroupAttributeBlob::decode(blob.as_slice()).ok())
             .and_then(|attr| match attr.content {
-                Some(gp::group_attribute_blob::Content::Title(t)) if !t.trim().is_empty() => Some(t),
+                Some(gp::group_attribute_blob::Content::Title(t)) if !t.trim().is_empty() => {
+                    Some(t)
+                }
                 _ => None,
             })
     };
@@ -921,14 +929,14 @@ mod tests {
         let raw_id = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let item_key = StorageKey::derive_item_key_from_record_ikm(&record_ikm, &raw_id);
         let record = StorageRecord {
-            record: Some(crate::proto::signalservice::storage_record::Record::Contact(
-                ContactRecord {
+            record: Some(
+                crate::proto::signalservice::storage_record::Record::Contact(ContactRecord {
                     aci: "11111111-2222-3333-4444-555555555555".into(),
                     given_name: "Ada".into(),
                     family_name: "Lovelace".into(),
                     ..Default::default()
-                },
-            )),
+                }),
+            ),
         };
         let item_wire = StorageItem {
             key: raw_id,
@@ -974,7 +982,8 @@ mod tests {
         let wire = Group {
             public_key: zkgroup::serialize(&params.get_public_params()).to_vec(),
             title: params.encrypt_blob([1u8; 32], &title_blob.encode_to_vec()),
-            disappearing_messages_timer: params.encrypt_blob([2u8; 32], &timer_blob.encode_to_vec()),
+            disappearing_messages_timer: params
+                .encrypt_blob([2u8; 32], &timer_blob.encode_to_vec()),
             version: 4,
             members: vec![gp::Member {
                 user_id: zkgroup::serialize(&enc_uid).to_vec(),

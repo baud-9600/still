@@ -263,7 +263,8 @@ impl EnvelopeProcessor {
     }
 
     pub fn clean_up(&self) -> Result<()> {
-        self.store.transaction(|conn| clean_up_orphans(&ChatDao::new(conn)))?;
+        self.store
+            .transaction(|conn| clean_up_orphans(&ChatDao::new(conn)))?;
         Ok(())
     }
 
@@ -359,8 +360,11 @@ impl EnvelopeProcessor {
             sent.destination_service_id.as_deref(),
             sent.destination_service_id_binary.as_deref(),
         ) {
-            let rid =
-                self.upsert_recipient(dao, &dest.service_id_string(), sent.destination_e164.as_deref())?;
+            let rid = self.upsert_recipient(
+                dao,
+                &dest.service_id_string(),
+                sent.destination_e164.as_deref(),
+            )?;
             direct_thread(dao, rid)?
         } else {
             return Ok(None);
@@ -423,7 +427,10 @@ impl EnvelopeProcessor {
                 }
             }
         }
-        if let Some(del_ts) = message.delete.as_ref().and_then(|d| d.target_sent_timestamp)
+        if let Some(del_ts) = message
+            .delete
+            .as_ref()
+            .and_then(|d| d.target_sent_timestamp)
             && let Some(target) = dao.message_by(del_ts as i64, sender_id)?
         {
             dao.delete_message(target.id)?;
@@ -473,9 +480,10 @@ impl EnvelopeProcessor {
         read: &sync_message::Read,
         now: i64,
     ) -> still_store::Result<Option<i64>> {
-        let Some(aci) =
-            parse_service_id(read.sender_aci.as_deref(), read.sender_aci_binary.as_deref())
-        else {
+        let Some(aci) = parse_service_id(
+            read.sender_aci.as_deref(),
+            read.sender_aci_binary.as_deref(),
+        ) else {
             return Ok(None);
         };
         let Some(sender) = dao.recipient_by_aci(&aci.service_id_string())? else {
@@ -493,7 +501,11 @@ impl EnvelopeProcessor {
         Ok((left == 0).then_some(thread))
     }
 
-    fn apply_receipt(&self, dao: &ChatDao<'_>, receipt: &ReceiptMessage) -> still_store::Result<()> {
+    fn apply_receipt(
+        &self,
+        dao: &ChatDao<'_>,
+        receipt: &ReceiptMessage,
+    ) -> still_store::Result<()> {
         let status = match receipt.r#type() {
             receipt_message::Type::Delivery => MESSAGE_STATUS_DELIVERED,
             receipt_message::Type::Read => MESSAGE_STATUS_READ,
@@ -570,7 +582,8 @@ impl EnvelopeProcessor {
                 let name = if aci_str == self.self_aci {
                     "you".to_string()
                 } else {
-                    dao.name_of(&aci_str)?.unwrap_or_else(|| "someone".to_string())
+                    dao.name_of(&aci_str)?
+                        .unwrap_or_else(|| "someone".to_string())
                 };
                 let replacement: Vec<u16> = format!("@{name}").encode_utf16().collect();
                 utf16.splice(start..end, replacement);
@@ -634,9 +647,8 @@ impl EnvelopeProcessor {
             return Ok(None);
         }
         let expires_in = message.expire_timer.unwrap_or(0) as i32;
-        let expire_started = expire_started_at.or_else(|| {
-            (sender_id.is_none() && expires_in > 0).then_some(now)
-        });
+        let expire_started =
+            expire_started_at.or_else(|| (sender_id.is_none() && expires_in > 0).then_some(now));
         let (quote_text, quote_author_id, quote_sent_at) = match message.quote.as_ref() {
             Some(q) => {
                 let qt = q
@@ -645,13 +657,14 @@ impl EnvelopeProcessor {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("Attachment")
                     .to_string();
-                let qa = match parse_service_id(
-                    q.author_aci.as_deref(),
-                    q.author_aci_binary.as_deref(),
-                ) {
-                    Some(sid) => Some(self.upsert_recipient(dao, &sid.service_id_string(), None)?),
-                    None => None,
-                };
+                let qa =
+                    match parse_service_id(q.author_aci.as_deref(), q.author_aci_binary.as_deref())
+                    {
+                        Some(sid) => {
+                            Some(self.upsert_recipient(dao, &sid.service_id_string(), None)?)
+                        }
+                        None => None,
+                    };
                 (Some(qt), qa, q.id.map(|id| id as i64))
             }
             None => (None, None, None),

@@ -606,7 +606,10 @@ fn import_chat_item(
         }
     }
 
-    let current_last = dao.thread(thread_id)?.map(|t| t.last_message_at).unwrap_or(0);
+    let current_last = dao
+        .thread(thread_id)?
+        .map(|t| t.last_message_at)
+        .unwrap_or(0);
     if sent_at > current_last {
         let snippet: String = body.chars().take(120).collect();
         dao.touch_thread(thread_id, sent_at, Some(&snippet), 0)?;
@@ -645,6 +648,13 @@ impl HistoryImport {
     ) where
         F: FnMut(Option<&str>),
     {
-        run_if_pending(&self.transport, receive_loop, stop_rx, &self.store, on_progress).await;
+        run_if_pending(
+            &self.transport,
+            receive_loop,
+            stop_rx,
+            &self.store,
+            on_progress,
+        )
+        .await;
     }
 }

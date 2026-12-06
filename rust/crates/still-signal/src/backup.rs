@@ -35,10 +35,7 @@ pub struct BackupArchiveSecrets {
 }
 
 /// Derives `(hmac_key, aes_key)` matching Signal's `MessageBackupKey::derive(&BackupKey(key), &id, None)`.
-pub fn derive_history_backup_secrets(
-    ephemeral_key: [u8; 32],
-    aci: Aci,
-) -> BackupArchiveSecrets {
+pub fn derive_history_backup_secrets(ephemeral_key: [u8; 32], aci: Aci) -> BackupArchiveSecrets {
     let backup_key = BackupKey::<1>(ephemeral_key);
     let backup_id = backup_key.derive_backup_id(&aci);
 

@@ -180,9 +180,13 @@ async fn register_and_commit(
     device_name: &str,
 ) -> Result<u32> {
     let prepared = prepare_secondary_link(msg, device_name)?;
-    let device_id =
-        register_secondary_device(transport, prepared.aci, &prepared.password, &prepared.request)
-            .await?;
+    let device_id = register_secondary_device(
+        transport,
+        prepared.aci,
+        &prepared.password,
+        &prepared.request,
+    )
+    .await?;
     commit_secondary_link(store, &prepared, device_id)?;
     Ok(device_id)
 }
@@ -610,7 +614,8 @@ fn build_primary_provision_message(
         let profile_key = acct.get_bytes(keys::PROFILE_KEY)?;
         let pool = acct.get_secret_string(keys::ACCOUNT_ENTROPY_POOL)?;
         let auth_salt = acct.get_bytes(keys::AUTH_CREDENTIAL_SALT)?;
-        let read_receipts = acct.get_string(keys::SETTING_READ_RECEIPTS)?
+        let read_receipts = acct
+            .get_string(keys::SETTING_READ_RECEIPTS)?
             .map(|v| v != "false")
             .unwrap_or(true);
 
@@ -769,7 +774,8 @@ mod tests {
     fn primary_provision_message_roundtrips_and_persists_media_root_key() {
         let mut suffix = [0u8; 8];
         rand::rng().fill_bytes(&mut suffix);
-        let path = std::env::temp_dir().join(format!("still_link_primary_{}.db", hex::encode(suffix)));
+        let path =
+            std::env::temp_dir().join(format!("still_link_primary_{}.db", hex::encode(suffix)));
         let mut db_key = [0u8; DB_KEY_LEN];
         rand::rng().fill_bytes(&mut db_key);
         let store = StillStore::open(&path, &db_key).unwrap();
@@ -805,17 +811,26 @@ mod tests {
         let decoded = decrypt_provision_envelope(&secondary, &env).unwrap();
 
         assert_eq!(decoded.provisioning_code.as_deref(), Some("654321"));
-        assert_eq!(decoded.aci.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+        assert_eq!(
+            decoded.aci.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
         assert_eq!(decoded.aci_binary.as_ref().map(Vec::len), Some(16));
         assert_eq!(decoded.pni_binary.as_ref().map(Vec::len), Some(16));
         assert_eq!(decoded.account_entropy_pool.as_deref(), Some(pool.as_str()));
-        assert_eq!(decoded.auth_credential_salt.as_deref(), Some(salt.as_slice()));
+        assert_eq!(
+            decoded.auth_credential_salt.as_deref(),
+            Some(salt.as_slice())
+        );
         let first_media_key = decoded.media_root_backup_key.clone().unwrap();
         assert_eq!(first_media_key.len(), 32);
 
         // Calling a second time must reuse the persisted media_root_backup_key.
         let msg2 = build_primary_provision_message(&store, "999999".into()).unwrap();
-        assert_eq!(msg2.media_root_backup_key.as_deref(), Some(first_media_key.as_slice()));
+        assert_eq!(
+            msg2.media_root_backup_key.as_deref(),
+            Some(first_media_key.as_slice())
+        );
 
         // Linked device (device_id != 1) must be rejected as NotPrimary.
         store

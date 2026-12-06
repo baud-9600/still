@@ -177,8 +177,7 @@ impl SignalProtocolStore {
 
     pub fn load_all_signed_pre_keys(&self) -> Result<Vec<SignedPreKeyRecord>> {
         let conn = self.lock_store()?;
-        let mut stmt =
-            conn.prepare("SELECT record FROM signed_prekey WHERE account = ?1")?;
+        let mut stmt = conn.prepare("SELECT record FROM signed_prekey WHERE account = ?1")?;
         let blobs = stmt
             .query_map([self.account.as_i32()], |r| r.get::<_, Vec<u8>>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -393,10 +392,8 @@ impl SignalProtocolStore {
                 |r| r.get(0),
             )
             .optional()?;
-        blob.map(|b| {
-            IdentityKey::decode(&b).map_err(|e| StoreError::InvalidData(e.to_string()))
-        })
-        .transpose()
+        blob.map(|b| IdentityKey::decode(&b).map_err(|e| StoreError::InvalidData(e.to_string())))
+            .transpose()
     }
 
     /// Explicitly accepts and overwrites a remote identity key (e.g., when user retries after a
@@ -480,9 +477,8 @@ impl SignalProtocolStore {
 
     pub fn sender_key_shared_with(&self, distribution_id: Uuid) -> Result<Vec<ProtocolAddress>> {
         let conn = self.lock_store()?;
-        let mut stmt = conn.prepare(
-            "SELECT address, deviceId FROM sender_key_shared WHERE distributionId = ?1",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT address, deviceId FROM sender_key_shared WHERE distributionId = ?1")?;
         let rows = stmt
             .query_map([distribution_id.to_string()], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
@@ -493,8 +489,9 @@ impl SignalProtocolStore {
                 let dev_u8 = u8::try_from(dev).map_err(|_| {
                     StoreError::InvalidData(format!("device id out of range: {dev}"))
                 })?;
-                let device_id = DeviceId::new(dev_u8)
-                    .map_err(|e| StoreError::InvalidData(format!("invalid device id {dev}: {e}")))?;
+                let device_id = DeviceId::new(dev_u8).map_err(|e| {
+                    StoreError::InvalidData(format!("invalid device id {dev}: {e}"))
+                })?;
                 Ok(ProtocolAddress::new(name, device_id))
             })
             .collect()
@@ -523,9 +520,8 @@ impl SignalProtocolStore {
 
     pub fn clear_sender_key_shared_with(&self, addresses: &[ProtocolAddress]) -> Result<()> {
         let conn = self.lock_store()?;
-        let mut stmt = conn.prepare(
-            "DELETE FROM sender_key_shared WHERE address = ?1 AND deviceId = ?2",
-        )?;
+        let mut stmt =
+            conn.prepare("DELETE FROM sender_key_shared WHERE address = ?1 AND deviceId = ?2")?;
         for addr in addresses {
             stmt.execute(params![addr.name(), u32::from(addr.device_id()) as i64])?;
         }
@@ -624,7 +620,9 @@ impl IdentityKeyStore for SignalProtocolStore {
             .map_err(|e| db_err("is_trusted_identity", e))?;
         match existing {
             None => Ok(true),
-            Some((prev, trust)) => Ok(trust == 0 && prev.as_slice() == identity.serialize().as_ref()),
+            Some((prev, trust)) => {
+                Ok(trust == 0 && prev.as_slice() == identity.serialize().as_ref())
+            }
         }
     }
 
@@ -711,7 +709,11 @@ impl PreKeyStore for SignalProtocolStore {
         PreKeyRecord::deserialize(&bytes)
     }
 
-    async fn save_pre_key(&mut self, prekey_id: PreKeyId, record: &PreKeyRecord) -> ProtoResult<()> {
+    async fn save_pre_key(
+        &mut self,
+        prekey_id: PreKeyId,
+        record: &PreKeyRecord,
+    ) -> ProtoResult<()> {
         let conn = self.lock("save_pre_key")?;
         let bytes = Zeroizing::new(record.serialize()?);
         conn.execute(
@@ -944,9 +946,8 @@ fn archive_sessions_on_conn(
     account: AccountKind,
     address_name: &str,
 ) -> Result<()> {
-    let mut stmt = conn.prepare(
-        "SELECT deviceId, record FROM session WHERE account = ?1 AND address = ?2",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT deviceId, record FROM session WHERE account = ?1 AND address = ?2")?;
     let rows = stmt
         .query_map(params![account.as_i32(), address_name], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))

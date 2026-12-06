@@ -300,7 +300,9 @@ impl StillEngine {
         {
             log::info!("Migrating legacy plaintext Room v12 database to PQ encrypted store");
             migrate_plaintext_to_encrypted(legacy, db_path, &*key)?;
-            log::info!("Encrypted store created; legacy plaintext DB retained until first live Signal connection");
+            log::info!(
+                "Encrypted store created; legacy plaintext DB retained until first live Signal connection"
+            );
         }
 
         let store = StillStore::open(db_path, &*key)?;
@@ -358,21 +360,22 @@ impl StillEngine {
 
     /// Returns signed-in account metadata, or `None` if not linked/registered yet.
     pub fn account_info(&self) -> Result<Option<AccountInfo>> {
-        self.store.with_conn(|conn| {
-            let acct = AccountDao::new(conn);
-            if !acct.is_linked()? {
-                return Ok(None);
-            }
-            let Some(aci) = acct.aci()? else {
-                return Ok(None);
-            };
-            Ok(Some(AccountInfo {
-                number: acct.number()?,
-                device_id: acct.device_id()? as i32,
-                aci,
-            }))
-        })
-        .map_err(Into::into)
+        self.store
+            .with_conn(|conn| {
+                let acct = AccountDao::new(conn);
+                if !acct.is_linked()? {
+                    return Ok(None);
+                }
+                let Some(aci) = acct.aci()? else {
+                    return Ok(None);
+                };
+                Ok(Some(AccountInfo {
+                    number: acct.number()?,
+                    device_id: acct.device_id()? as i32,
+                    aci,
+                }))
+            })
+            .map_err(Into::into)
     }
 
     /// Starts the persistent receive loop, send queue, prekey refresh, disappearing-message
@@ -556,7 +559,8 @@ impl StillEngine {
                                         .as_deref()
                                         .map(|b| b.chars().take(120).collect::<String>())
                                         .or_else(|| {
-                                            (m.attachment_count > 0).then(|| "Attachment".to_owned())
+                                            (m.attachment_count > 0)
+                                                .then(|| "Attachment".to_owned())
                                         })
                                 });
                                 dao.set_snippet(*tid, snippet.as_deref())?;
@@ -570,7 +574,8 @@ impl StillEngine {
                         .ok()
                         .flatten()
                         .unwrap_or(i64::MAX);
-                    let wait_ms = next_ms.saturating_sub(now_millis()).clamp(1_000, 3_600_000) as u64;
+                    let wait_ms =
+                        next_ms.saturating_sub(now_millis()).clamp(1_000, 3_600_000) as u64;
                     tokio::select! {
                         _ = sess.expiry_notify.notified() => {}
                         _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
@@ -660,7 +665,11 @@ impl StillEngine {
             )?;
             acct.put_str(
                 keys::SETTING_TYPING,
-                if next.typing_indicators { "true" } else { "false" },
+                if next.typing_indicators {
+                    "true"
+                } else {
+                    "false"
+                },
             )?;
             acct.put_str(
                 SETTING_NOTIFICATIONS,
@@ -734,10 +743,7 @@ impl StillEngine {
             .into_iter()
             .map(|r| Member {
                 id: r.id,
-                name: r
-                    .name
-                    .or(r.e164)
-                    .unwrap_or_else(|| "Unknown".to_owned()),
+                name: r.name.or(r.e164).unwrap_or_else(|| "Unknown".to_owned()),
             })
             .collect())
     }
@@ -766,14 +772,17 @@ impl StillEngine {
                 AttachmentKind::Voice => "Voice",
                 AttachmentKind::File => "File",
             };
-            by_msg.entry(f.message_id).or_default().push(ChatAttachment {
-                id: f.id,
-                kind,
-                path: f.local_path,
-                name: f.file_name.unwrap_or_else(|| default_name.to_owned()),
-                size: f.size,
-                content_type: f.content_type,
-            });
+            by_msg
+                .entry(f.message_id)
+                .or_default()
+                .push(ChatAttachment {
+                    id: f.id,
+                    kind,
+                    path: f.local_path,
+                    name: f.file_name.unwrap_or_else(|| default_name.to_owned()),
+                    size: f.size,
+                    content_type: f.content_type,
+                });
         }
 
         Ok(rows
@@ -840,8 +849,7 @@ impl StillEngine {
                     let author = match row.quote_author_id {
                         Some(qid) => match dao.recipient(qid)? {
                             Some(r)
-                                if r.aci.is_some()
-                                    && r.aci.as_deref() == self_aci.as_deref() =>
+                                if r.aci.is_some() && r.aci.as_deref() == self_aci.as_deref() =>
                             {
                                 "You".to_owned()
                             }
@@ -884,9 +892,8 @@ impl StillEngine {
                     }
                 })
                 .collect();
-            let mut reactions_stmt = conn.prepare(
-                "SELECT emoji FROM reaction WHERE messageId = ?1 ORDER BY rowid",
-            )?;
+            let mut reactions_stmt =
+                conn.prepare("SELECT emoji FROM reaction WHERE messageId = ?1 ORDER BY rowid")?;
             let reaction_list: Vec<String> = reactions_stmt
                 .query_map([message_id], |r| r.get::<_, String>(0))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -980,15 +987,8 @@ impl StillEngine {
         };
         let local_id = libsignal_core::ServiceId::Aci(self_aci).service_id_binary();
         let remote_id = libsignal_core::ServiceId::Aci(their_aci).service_id_binary();
-        let fp = Fingerprint::new(
-            2,
-            5200,
-            &local_id,
-            ours.identity_key(),
-            &remote_id,
-            &theirs,
-        )
-        .map_err(|_| SignalError::Crypto("fingerprint computation failed"))?;
+        let fp = Fingerprint::new(2, 5200, &local_id, ours.identity_key(), &remote_id, &theirs)
+            .map_err(|_| SignalError::Crypto("fingerprint computation failed"))?;
         Ok(Some(fp.display.to_string()))
     }
 
@@ -999,7 +999,9 @@ impl StillEngine {
             Arc::clone(&self.transport),
             self.attachments_dir.clone(),
         );
-        Ok(manager.read_attachment_bytes(Path::new(local_path))?.to_vec())
+        Ok(manager
+            .read_attachment_bytes(Path::new(local_path))?
+            .to_vec())
     }
 
     /// Streams decryption of a local attachment file into `dest_path` without buffering the whole
@@ -1105,7 +1107,12 @@ impl StillEngine {
         };
         let events = Arc::clone(&self.events);
         self.runtime.spawn(async move {
-            if sess.attachments.fetch_by_id(attachment_id).await.unwrap_or(false) {
+            if sess
+                .attachments
+                .fetch_by_id(attachment_id)
+                .await
+                .unwrap_or(false)
+            {
                 events.on_data_changed();
             }
         });
@@ -1284,7 +1291,12 @@ impl StillEngine {
         };
         let is_group = self
             .store
-            .with_conn(|c| Ok(ChatDao::new(c).thread(thread_id)?.and_then(|t| t.group_master_key).is_some()))
+            .with_conn(|c| {
+                Ok(ChatDao::new(c)
+                    .thread(thread_id)?
+                    .and_then(|t| t.group_master_key)
+                    .is_some())
+            })
             .unwrap_or(false);
         let transport = Arc::clone(&self.transport);
         let events = Arc::clone(&self.events);
@@ -1300,7 +1312,13 @@ impl StillEngine {
                     .await
                 {
                     sess.send_queue
-                        .announce_group_change(&auth_ws, unauth.as_deref(), thread_id, Some(signed), &former)
+                        .announce_group_change(
+                            &auth_ws,
+                            unauth.as_deref(),
+                            thread_id,
+                            Some(signed),
+                            &former,
+                        )
                         .await;
                     events.on_data_changed();
                 }
@@ -1339,7 +1357,11 @@ impl StillEngine {
         let events = Arc::clone(&self.events);
         let created = self.runtime.block_on(async move {
             let auth_ws = sess.receive_loop.active_connection().await?;
-            let tid = sess.directory.create_group(&auth_ws, &name, &ids).await.ok()?;
+            let tid = sess
+                .directory
+                .create_group(&auth_ws, &name, &ids)
+                .await
+                .ok()?;
             let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
             sess.send_queue
                 .announce_group_change(&auth_ws, unauth.as_deref(), tid, None, &[])
@@ -1366,7 +1388,13 @@ impl StillEngine {
             {
                 let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
                 sess.send_queue
-                    .announce_group_change(&auth_ws, unauth.as_deref(), thread_id, Some(signed), &former)
+                    .announce_group_change(
+                        &auth_ws,
+                        unauth.as_deref(),
+                        thread_id,
+                        Some(signed),
+                        &former,
+                    )
                     .await;
                 events.on_data_changed();
             }
@@ -1388,7 +1416,13 @@ impl StillEngine {
             {
                 let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
                 sess.send_queue
-                    .announce_group_change(&auth_ws, unauth.as_deref(), thread_id, Some(signed), &former)
+                    .announce_group_change(
+                        &auth_ws,
+                        unauth.as_deref(),
+                        thread_id,
+                        Some(signed),
+                        &former,
+                    )
                     .await;
                 events.on_data_changed();
             }
@@ -1410,7 +1444,13 @@ impl StillEngine {
             {
                 let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
                 sess.send_queue
-                    .announce_group_change(&auth_ws, unauth.as_deref(), thread_id, Some(signed), &former)
+                    .announce_group_change(
+                        &auth_ws,
+                        unauth.as_deref(),
+                        thread_id,
+                        Some(signed),
+                        &former,
+                    )
                     .await;
                 events.on_data_changed();
             }
@@ -1429,7 +1469,13 @@ impl StillEngine {
             {
                 let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
                 sess.send_queue
-                    .announce_group_change(&auth_ws, unauth.as_deref(), thread_id, Some(signed), &former)
+                    .announce_group_change(
+                        &auth_ws,
+                        unauth.as_deref(),
+                        thread_id,
+                        Some(signed),
+                        &former,
+                    )
                     .await;
                 let _ = sess.processor.note(thread_id, "You left the group");
                 events.on_data_changed();
@@ -1603,8 +1649,14 @@ impl StillEngine {
                 return false;
             };
             let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
-            send_call_signaling(&sess.send_queue, &auth_ws, unauth.as_deref(), &remote_aci, msg)
-                .await
+            send_call_signaling(
+                &sess.send_queue,
+                &auth_ws,
+                unauth.as_deref(),
+                &remote_aci,
+                msg,
+            )
+            .await
         })
     }
 }
@@ -1618,12 +1670,10 @@ pub fn run_live_connect_check() -> Result<String> {
         .build()
         .map_err(|_| SignalError::Config("failed to create tokio runtime"))?;
     rt.block_on(async move {
-        let (conn, _events) = tokio::time::timeout(
-            Duration::from_secs(30),
-            transport.connect_unauthenticated(),
-        )
-        .await
-        .map_err(|_| SignalError::Transport("unauth connect timed out".into()))??;
+        let (conn, _events) =
+            tokio::time::timeout(Duration::from_secs(30), transport.connect_unauthenticated())
+                .await
+                .map_err(|_| SignalError::Transport("unauth connect timed out".into()))??;
         let info = format!("{:?}", conn.connection_info());
         let _ = tokio::time::timeout(Duration::from_secs(10), conn.disconnect()).await;
         Ok(format!("connected: {info}"))
@@ -2003,12 +2053,8 @@ fn read_settings(store: &StillStore) -> Result<AppSettings> {
                 .as_deref()
                 == Some("true");
             let typing = acct.get_string(keys::SETTING_TYPING)?.as_deref() != Some("false");
-            let notifications =
-                acct.get_string(SETTING_NOTIFICATIONS)?.as_deref() != Some("false");
-            let preview = acct
-                .get_i64(SETTING_PREVIEW)?
-                .unwrap_or(0)
-                .clamp(0, 2) as i32;
+            let notifications = acct.get_string(SETTING_NOTIFICATIONS)?.as_deref() != Some("false");
+            let preview = acct.get_i64(SETTING_PREVIEW)?.unwrap_or(0).clamp(0, 2) as i32;
             let enter_sends = acct.get_string(SETTING_ENTER_SENDS)?.as_deref() == Some("true");
             let large_text = acct.get_string(SETTING_LARGE_TEXT)?.as_deref() == Some("true");
             Ok(AppSettings {
@@ -2254,7 +2300,10 @@ mod tests {
         assert_eq!(msgs[0].attachments.len(), 1);
         let enc_att_path = msgs[0].attachments[0].path.as_deref().unwrap();
         assert!(enc_att_path.ends_with(".stla"));
-        assert_ne!(std::fs::read(enc_att_path).unwrap(), b"JPEG_PLAINTEXT_BYTES");
+        assert_ne!(
+            std::fs::read(enc_att_path).unwrap(),
+            b"JPEG_PLAINTEXT_BYTES"
+        );
         assert_eq!(
             engine.read_attachment_bytes(enc_att_path).unwrap(),
             b"JPEG_PLAINTEXT_BYTES"
@@ -2277,15 +2326,27 @@ mod tests {
         let tmp_send = dir.join("picked.txt");
         std::fs::write(&tmp_send, b"SECRET_DOC").unwrap();
         engine
-            .send_file(tid, tmp_send.to_str().unwrap(), "text/plain", Some("note.txt"), false)
+            .send_file(
+                tid,
+                tmp_send.to_str().unwrap(),
+                "text/plain",
+                Some("note.txt"),
+                false,
+            )
             .unwrap();
-        assert!(!tmp_send.exists(), "plaintext source file must be removed after vaulting");
+        assert!(
+            !tmp_send.exists(),
+            "plaintext source file must be removed after vaulting"
+        );
 
         let msgs_after = engine.messages(tid, 60).unwrap();
         assert_eq!(msgs_after.len(), 3);
         let sent_file_path = msgs_after[2].attachments[0].path.as_deref().unwrap();
         assert!(sent_file_path.ends_with(".stla"));
-        assert_eq!(engine.read_attachment_bytes(sent_file_path).unwrap(), b"SECRET_DOC");
+        assert_eq!(
+            engine.read_attachment_bytes(sent_file_path).unwrap(),
+            b"SECRET_DOC"
+        );
 
         engine.mark_read(tid).unwrap();
         assert_eq!(engine.thread(tid).unwrap().unwrap().unread, 0);

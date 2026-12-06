@@ -5,10 +5,10 @@
 
 use libsignal_core::{Aci, DeviceId, Pni, ServiceId};
 use libsignal_protocol::{
-    CiphertextMessageType, IdentityKeyStore, KyberPreKeyStore, PlaintextContent, PreKeySignalMessage,
-    PreKeyStore, ProtocolAddress, PublicKey, SenderKeyStore, SessionStore, SignalMessage,
-    SignalProtocolError, SignedPreKeyStore, Timestamp, group_decrypt, message_decrypt_prekey,
-    message_decrypt_signal, sealed_sender_decrypt_to_usmc,
+    CiphertextMessageType, IdentityKeyStore, KyberPreKeyStore, PlaintextContent,
+    PreKeySignalMessage, PreKeyStore, ProtocolAddress, PublicKey, SenderKeyStore, SessionStore,
+    SignalMessage, SignalProtocolError, SignedPreKeyStore, Timestamp, group_decrypt,
+    message_decrypt_prekey, message_decrypt_signal, sealed_sender_decrypt_to_usmc,
 };
 use prost::Message as _;
 use zeroize::Zeroizing;
@@ -436,10 +436,14 @@ fn envelope_source_address(envelope: &Envelope) -> Result<(ServiceId, DeviceId, 
         envelope.source_service_id.as_deref(),
         envelope.source_service_id_binary.as_deref(),
     )
-    .ok_or(SignalError::InvalidEnvelope("envelope missing source service id"))?;
+    .ok_or(SignalError::InvalidEnvelope(
+        "envelope missing source service id",
+    ))?;
     let raw_dev = envelope
         .source_device_id
-        .ok_or(SignalError::InvalidEnvelope("envelope missing source device"))?;
+        .ok_or(SignalError::InvalidEnvelope(
+            "envelope missing source device",
+        ))?;
     let dev_u8 = u8::try_from(raw_dev)
         .map_err(|_| SignalError::InvalidEnvelope("source device id out of range"))?;
     let device_id = DeviceId::new(dev_u8)
@@ -464,18 +468,14 @@ mod tests {
 
     #[test]
     fn resendable_error_classification_excludes_reused_base_key() {
-        assert!(!is_resendable_protocol_error(&SignalProtocolError::InvalidState(
-            "process_prekey",
-            "reused base key".into(),
-        )));
+        assert!(!is_resendable_protocol_error(
+            &SignalProtocolError::InvalidState("process_prekey", "reused base key".into(),)
+        ));
         assert!(!is_resendable_protocol_error(
             &SignalProtocolError::DuplicatedMessage(1, 2)
         ));
         assert!(is_resendable_protocol_error(
-            &SignalProtocolError::InvalidMessage(
-                CiphertextMessageType::Whisper,
-                "bad mac".into(),
-            )
+            &SignalProtocolError::InvalidMessage(CiphertextMessageType::Whisper, "bad mac".into(),)
         ));
     }
 }

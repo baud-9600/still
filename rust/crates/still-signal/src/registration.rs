@@ -44,7 +44,9 @@ impl TransportRegistrationConnector {
         Self { transport }
     }
 
-    pub fn boxed(transport: Arc<SignalTransport>) -> Box<dyn ConnectUnauthChat + Send + Sync + std::panic::UnwindSafe> {
+    pub fn boxed(
+        transport: Arc<SignalTransport>,
+    ) -> Box<dyn ConnectUnauthChat + Send + Sync + std::panic::UnwindSafe> {
         Box::new(Self::new(transport))
     }
 }
@@ -118,7 +120,10 @@ pub fn normalize_pin(pin: &str) -> Zeroizing<Vec<u8>> {
         .chars()
         .all(|c| c.is_ascii_digit() || c.is_ascii_whitespace())
     {
-        let compact: String = trimmed.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let compact: String = trimmed
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
         return Zeroizing::new(compact.into_bytes());
     }
     Zeroizing::new(trimmed.as_bytes().to_vec())
@@ -148,7 +153,9 @@ pub async fn restore_master_key_svr2(
             Err(e) if e.is_enclave_not_found() => continue,
             Err(Svr2Error::Connect(e)) => return Svr2RestoreOutcome::NetworkError(e.to_string()),
             Err(Svr2Error::AllConnectionAttemptsFailed) => {
-                return Svr2RestoreOutcome::NetworkError("all SVR2 connection attempts failed".into());
+                return Svr2RestoreOutcome::NetworkError(
+                    "all SVR2 connection attempts failed".into(),
+                );
             }
             Err(e) => return Svr2RestoreOutcome::OtherError(e.to_string()),
         };
@@ -159,8 +166,14 @@ pub async fn restore_master_key_svr2(
                     return Svr2RestoreOutcome::OtherError("invalid SVR2 ciphertext length".into());
                 };
                 match pin_hash.decode_master_key(&blob) {
-                    Some(master_key) => return Svr2RestoreOutcome::Restored(Zeroizing::new(master_key)),
-                    None => return Svr2RestoreOutcome::OtherError("SVR2 master key decryption failed".into()),
+                    Some(master_key) => {
+                        return Svr2RestoreOutcome::Restored(Zeroizing::new(master_key));
+                    }
+                    None => {
+                        return Svr2RestoreOutcome::OtherError(
+                            "SVR2 master key decryption failed".into(),
+                        );
+                    }
                 }
             }
             Err(Svr2Error::RestoreFailed { tries_left }) => {

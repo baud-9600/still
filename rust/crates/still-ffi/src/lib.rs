@@ -580,7 +580,11 @@ impl StillCore {
             .collect())
     }
 
-    pub fn messages(&self, thread_id: i64, limit: i32) -> Result<Vec<FfiChatMessage>, StillFfiError> {
+    pub fn messages(
+        &self,
+        thread_id: i64,
+        limit: i32,
+    ) -> Result<Vec<FfiChatMessage>, StillFfiError> {
         let list = self.inner.messages(thread_id, limit).map_err(to_ffi_err)?;
         Ok(list.into_iter().map(map_chat_message).collect())
     }
@@ -687,9 +691,7 @@ impl StillCore {
     }
 
     pub fn clear_conversation(&self, thread_id: i64) -> Result<(), StillFfiError> {
-        self.inner
-            .clear_conversation(thread_id)
-            .map_err(to_ffi_err)
+        self.inner.clear_conversation(thread_id).map_err(to_ffi_err)
     }
 
     pub fn set_muted(&self, thread_id: i64, muted: bool) -> Result<(), StillFfiError> {
@@ -1003,7 +1005,10 @@ pub fn libraries_updated() -> String {
 /// Runs the core self-check (encrypted AES-256/HMAC-SHA512 SQLite + AttachmentVault + ML-KEM-1024 +
 /// libsignal-net/BoringSSL + ZeroAlloc) against `db_path` using the 32-byte `db_key`.
 #[export]
-pub fn run_core_self_check(db_path: String, db_key: Vec<u8>) -> Result<CoreDiagnostics, StillFfiError> {
+pub fn run_core_self_check(
+    db_path: String,
+    db_key: Vec<u8>,
+) -> Result<CoreDiagnostics, StillFfiError> {
     let key = Zeroizing::new(db_key);
     let report = still_core::run_self_check(&db_path, &key).map_err(to_ffi_err)?;
 
@@ -1040,8 +1045,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("still-ffi-selfcheck-{nanos}.db"));
         let key = vec![0x42u8; 32];
 
-        let diag = run_core_self_check(path.to_string_lossy().into_owned(), key)
-            .expect("ffi self-check");
+        let diag =
+            run_core_self_check(path.to_string_lossy().into_owned(), key).expect("ffi self-check");
         assert!(diag.db_roundtrip_ok);
         assert!(diag.wrong_key_rejected);
         assert!(diag.zeroizing_alloc_active);

@@ -276,14 +276,18 @@ impl<'a> ChatDao<'a> {
     }
 
     pub fn set_recipient_number(&self, id: i64, e164: &str) -> Result<()> {
-        self.conn
-            .execute("UPDATE recipient SET e164 = ?1 WHERE id = ?2", params![e164, id])?;
+        self.conn.execute(
+            "UPDATE recipient SET e164 = ?1 WHERE id = ?2",
+            params![e164, id],
+        )?;
         Ok(())
     }
 
     pub fn set_recipient_name(&self, id: i64, name: Option<&str>) -> Result<()> {
-        self.conn
-            .execute("UPDATE recipient SET name = ?1 WHERE id = ?2", params![name, id])?;
+        self.conn.execute(
+            "UPDATE recipient SET name = ?1 WHERE id = ?2",
+            params![name, id],
+        )?;
         Ok(())
     }
 
@@ -459,10 +463,8 @@ impl<'a> ChatDao<'a> {
     }
 
     pub fn set_group_members(&self, thread_id: i64, recipient_ids: &[i64]) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM group_member WHERE threadId = ?1",
-            [thread_id],
-        )?;
+        self.conn
+            .execute("DELETE FROM group_member WHERE threadId = ?1", [thread_id])?;
         let mut stmt = self.conn.prepare(
             "INSERT OR REPLACE INTO group_member (threadId, recipientId) VALUES (?1, ?2)",
         )?;
@@ -733,7 +735,12 @@ impl<'a> ChatDao<'a> {
 
     // --- Additional EnvelopeProcessor & Directory helpers (1:1 with Room ChatDao) ---
 
-    pub fn count_message(&self, thread_id: i64, sent_at: i64, sender_id: Option<i64>) -> Result<i64> {
+    pub fn count_message(
+        &self,
+        thread_id: i64,
+        sent_at: i64,
+        sender_id: Option<i64>,
+    ) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM message WHERE threadId = ?1 AND sentAt = ?2 AND senderId IS ?3",
             params![thread_id, sent_at, sender_id],
@@ -795,7 +802,8 @@ impl<'a> ChatDao<'a> {
     }
 
     pub fn delete_message(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM message WHERE id = ?1", [id])?;
+        self.conn
+            .execute("DELETE FROM message WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -915,8 +923,10 @@ impl<'a> ChatDao<'a> {
     }
 
     pub fn delete_orphan_reactions(&self) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM reaction WHERE messageId NOT IN (SELECT id FROM message)", [])?;
+        self.conn.execute(
+            "DELETE FROM reaction WHERE messageId NOT IN (SELECT id FROM message)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -931,8 +941,10 @@ impl<'a> ChatDao<'a> {
     }
 
     pub fn delete_orphan_attachments(&self) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM attachment WHERE messageId NOT IN (SELECT id FROM message)", [])?;
+        self.conn.execute(
+            "DELETE FROM attachment WHERE messageId NOT IN (SELECT id FROM message)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -961,7 +973,11 @@ impl<'a> ChatDao<'a> {
         Ok(rows)
     }
 
-    pub fn recipients_needing_profile(&self, before_ms: i64, limit: i64) -> Result<Vec<RecipientRow>> {
+    pub fn recipients_needing_profile(
+        &self,
+        before_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<RecipientRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, aci, pni, e164, name, profileKey, profileName, profileFetchedAt, expireTimerVersion
              FROM recipient
@@ -1154,14 +1170,12 @@ impl<'a> ChatDao<'a> {
     }
 
     pub fn next_expiry(&self) -> Result<Option<i64>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT MIN(expireStartedAt + expiresIn * 1000) FROM message
+        Ok(self.conn.query_row(
+            "SELECT MIN(expireStartedAt + expiresIn * 1000) FROM message
                  WHERE expiresIn > 0 AND expireStartedAt IS NOT NULL",
-                [],
-                |r| r.get::<_, Option<i64>>(0),
-            )?)
+            [],
+            |r| r.get::<_, Option<i64>>(0),
+        )?)
     }
 
     pub fn last_sender_name(&self, thread_id: i64) -> Result<Option<String>> {

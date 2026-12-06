@@ -52,18 +52,19 @@ pub async fn send_sealed_message(
     online_only: bool,
     urgent: bool,
 ) -> SendApiOutcome {
-    let res = <Unauth<&ChatConnection> as libsignal_net_chat::api::messages::UnauthenticatedChatApi<
-        OverWs,
-    >>::send_message(
-        &Unauth(unauth_ws),
-        destination,
-        Timestamp::from_epoch_millis(timestamp_ms),
-        contents,
-        UserBasedSendAuthorization::User(UserBasedAuthorization::AccessKey(access_key)),
-        online_only,
-        urgent,
-    )
-    .await;
+    let res =
+        <Unauth<&ChatConnection> as libsignal_net_chat::api::messages::UnauthenticatedChatApi<
+            OverWs,
+        >>::send_message(
+            &Unauth(unauth_ws),
+            destination,
+            Timestamp::from_epoch_millis(timestamp_ms),
+            contents,
+            UserBasedSendAuthorization::User(UserBasedAuthorization::AccessKey(access_key)),
+            online_only,
+            urgent,
+        )
+        .await;
 
     match res {
         Ok(()) => SendApiOutcome::Accepted,

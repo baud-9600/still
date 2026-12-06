@@ -93,7 +93,8 @@ pub fn decrypt_attachment(
     }
 
     let actual_digest = Sha256::digest(wire);
-    if expected_digest.len() != 32 || actual_digest.as_slice().ct_eq(expected_digest).unwrap_u8() != 1
+    if expected_digest.len() != 32
+        || actual_digest.as_slice().ct_eq(expected_digest).unwrap_u8() != 1
     {
         return Err(SignalError::Crypto("attachment SHA-256 digest mismatch"));
     }
@@ -166,7 +167,9 @@ pub async fn download_cdn_object(
         .await?
         .ensure_success("/attachments/{id}")?;
     if reply.body.len() > max_bytes {
-        return Err(SignalError::Transport("downloaded attachment exceeds limit".into()));
+        return Err(SignalError::Transport(
+            "downloaded attachment exceeds limit".into(),
+        ));
     }
     Ok(reply.body)
 }
@@ -231,7 +234,9 @@ pub async fn upload_cdn_object(
                 )
                 .await?;
             if reply.status == http::StatusCode::TOO_MANY_REQUESTS {
-                return Err(SignalError::RateLimited(retry_after_from_headers(&reply.headers)));
+                return Err(SignalError::RateLimited(retry_after_from_headers(
+                    &reply.headers,
+                )));
             }
             reply.ensure_success("cdn3 upload")?;
         }
@@ -242,10 +247,7 @@ pub async fn upload_cdn_object(
                 http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/octet-stream"),
             );
-            start_headers.insert(
-                http::header::CONTENT_LENGTH,
-                HeaderValue::from_static("0"),
-            );
+            start_headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
             let init = transport
                 .https_request(
                     host,
@@ -261,7 +263,9 @@ pub async fn upload_cdn_object(
                 .headers
                 .get(http::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .ok_or(SignalError::Transport("cdn2 missing Location header".into()))?;
+                .ok_or(SignalError::Transport(
+                    "cdn2 missing Location header".into(),
+                ))?;
             let put_path = path_from_location(location);
 
             let mut put_headers = HeaderMap::new();
@@ -291,7 +295,9 @@ pub async fn upload_cdn_object(
                 )
                 .await?;
             if reply.status == http::StatusCode::TOO_MANY_REQUESTS {
-                return Err(SignalError::RateLimited(retry_after_from_headers(&reply.headers)));
+                return Err(SignalError::RateLimited(retry_after_from_headers(
+                    &reply.headers,
+                )));
             }
             reply.ensure_success("cdn2 upload")?;
         }

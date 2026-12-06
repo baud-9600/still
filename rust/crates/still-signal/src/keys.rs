@@ -198,15 +198,16 @@ pub async fn fetch_prekey_bundles(
     };
 
     if let (Some(uconn), Some(key)) = (unauth_ws, access_key) {
-        let res = <Unauth<&ChatConnection> as libsignal_net_chat::api::keys::UnauthenticatedChatApi<
-            OverWs,
-        >>::get_pre_keys(
-            &Unauth(uconn),
-            UserBasedAuthorization::AccessKey(key),
-            target,
-            spec,
-        )
-        .await;
+        let res =
+            <Unauth<&ChatConnection> as libsignal_net_chat::api::keys::UnauthenticatedChatApi<
+                OverWs,
+            >>::get_pre_keys(
+                &Unauth(uconn),
+                UserBasedAuthorization::AccessKey(key),
+                target,
+                spec,
+            )
+            .await;
         match res {
             Ok(pair) => return Ok(pair),
             Err(

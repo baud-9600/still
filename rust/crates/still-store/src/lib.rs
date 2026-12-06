@@ -265,7 +265,9 @@ pub fn migrate_plaintext_to_encrypted(
         let backup = rusqlite::backup::Backup::new(&src, &mut copy)?;
         backup.run_to_completion(100, std::time::Duration::from_millis(50), None)?;
         if backup.progress().remaining != 0 {
-            return Err(StoreError::Schema("incomplete plaintext database backup".into()));
+            return Err(StoreError::Schema(
+                "incomplete plaintext database backup".into(),
+            ));
         }
     }
 
@@ -598,7 +600,10 @@ mod tests {
                 &mut rng,
             )
             .await;
-            assert!(replay.is_err(), "replaying last-resort Kyber prekey must fail");
+            assert!(
+                replay.is_err(),
+                "replaying last-resort Kyber prekey must fail"
+            );
 
             // Bob replies back over the established Triple Ratchet.
             let msg2 = message_encrypt(
@@ -634,14 +639,10 @@ mod tests {
             let mut dist_bytes = [0u8; 16];
             rng.fill_bytes(&mut dist_bytes);
             let dist_id = Uuid::from_bytes(dist_bytes);
-            let skdm = create_sender_key_distribution_message(
-                &alice_addr,
-                dist_id,
-                &mut alice,
-                &mut rng,
-            )
-            .await
-            .unwrap();
+            let skdm =
+                create_sender_key_distribution_message(&alice_addr, dist_id, &mut alice, &mut rng)
+                    .await
+                    .unwrap();
             let skdm_roundtrip = SenderKeyDistributionMessage::try_from(skdm.serialized()).unwrap();
             process_sender_key_distribution_message(&alice_addr, &skdm_roundtrip, &mut bob)
                 .await
@@ -667,7 +668,12 @@ mod tests {
             );
             alice.archive_session(&bob_addr).unwrap();
             assert!(!alice.has_session(&bob_addr).unwrap());
-            assert!(alice.all_device_sessions(bob_addr.name()).unwrap().is_empty());
+            assert!(
+                alice
+                    .all_device_sessions(bob_addr.name())
+                    .unwrap()
+                    .is_empty()
+            );
 
             cleanup_db(&alice_path);
             cleanup_db(&bob_path);
@@ -764,9 +770,11 @@ mod tests {
                 assert_eq!(msgs[0].reactions.as_deref(), Some("👍"));
                 assert_eq!(chats.search("Quantum")?.len(), 1);
                 assert_eq!(chats.attachments_for_thread(tid)?.len(), 1);
-                assert!(chats
-                    .send_log("22222222-2222-2222-2222-222222222222", 1000)?
-                    .is_some());
+                assert!(
+                    chats
+                        .send_log("22222222-2222-2222-2222-222222222222", 1000)?
+                        .is_some()
+                );
 
                 // Marking read starts disappearing timer, then expiry deletes it.
                 let unread = chats.mark_thread_read(tid, 2000)?;
@@ -786,9 +794,7 @@ mod tests {
         let on_disk = fs::read(&att_path).unwrap();
         assert!(on_disk.starts_with(b"STLA"));
         assert!(
-            !on_disk
-                .windows(20)
-                .any(|w| w == b"SECRET_IMAGE_PAYLOAD"),
+            !on_disk.windows(20).any(|w| w == b"SECRET_IMAGE_PAYLOAD"),
             "attachment plaintext leaked to disk!"
         );
         assert_eq!(&*vault.read_decrypted(&att_path).unwrap(), &big);
@@ -833,7 +839,10 @@ mod tests {
 
             // First-seen key is trusted on save.
             assert_eq!(
-                proto.save_identity(&peer, id1.identity_key()).await.unwrap(),
+                proto
+                    .save_identity(&peer, id1.identity_key())
+                    .await
+                    .unwrap(),
                 IdentityChange::NewOrUnchanged
             );
             assert!(
@@ -845,7 +854,10 @@ mod tests {
 
             // A changed identity key is persisted as untrusted (trust = 1) and rejected for Sending.
             assert_eq!(
-                proto.save_identity(&peer, id2.identity_key()).await.unwrap(),
+                proto
+                    .save_identity(&peer, id2.identity_key())
+                    .await
+                    .unwrap(),
                 IdentityChange::ReplacedExisting
             );
             assert!(

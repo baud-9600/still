@@ -110,7 +110,10 @@ impl PreKeyManager {
         let now = now_millis();
         self.clean_up_rotated(account, now)?;
 
-        let Some(plan) = self.plan_refresh(account, ec_count, kyber_count, now).await? else {
+        let Some(plan) = self
+            .plan_refresh(account, ec_count, kyber_count, now)
+            .await?
+        else {
             return Ok(());
         };
         if plan.is_empty() {
@@ -172,9 +175,8 @@ impl PreKeyManager {
             self.store.with_conn(|conn| {
                 let acct = AccountDao::new(conn);
                 let mut rng = rand::rng();
-                let rand_id = |rng: &mut rand::rngs::ThreadRng| {
-                    rng.random_range(1u32..PREKEY_MAXIMUM_ID)
-                };
+                let rand_id =
+                    |rng: &mut rand::rngs::ThreadRng| rng.random_range(1u32..PREKEY_MAXIMUM_ID);
                 Ok((
                     acct.identity_key_pair(account)?,
                     acct.get_u32(key_names.next_ec)?
@@ -260,7 +262,10 @@ impl PreKeyManager {
             kyber_offset.wrapping_add(one_time_kyber.as_ref().map_or(0, |v| v.len() as u32)),
         );
         let last_resort_kyber = if last_resort_stale {
-            Some(generate_kyber_prekey(last_resort_id, identity.private_key())?)
+            Some(generate_kyber_prekey(
+                last_resort_id,
+                identity.private_key(),
+            )?)
         } else {
             None
         };
@@ -415,7 +420,10 @@ impl PreKeyManager {
         }
 
         if removed > 0 {
-            log::info!("Deleted {removed} expired {:?} signing/last-resort keys", account);
+            log::info!(
+                "Deleted {removed} expired {:?} signing/last-resort keys",
+                account
+            );
         }
         Ok(removed)
     }

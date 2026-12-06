@@ -302,9 +302,9 @@ impl ReceiveLoop {
         raw_envelope: &[u8],
         server_delivered_timestamp_ms: i64,
     ) -> Result<i64> {
-        Ok(self
-            .store
-            .with_conn(|conn| EnvelopeDao::new(conn).put(raw_envelope, server_delivered_timestamp_ms))?)
+        Ok(self.store.with_conn(|conn| {
+            EnvelopeDao::new(conn).put(raw_envelope, server_delivered_timestamp_ms)
+        })?)
     }
 
     /// Drains all cached envelopes from `envelope_cache`, decrypting and filing each one.
@@ -325,7 +325,10 @@ impl ReceiveLoop {
             filed = true;
             for row in rows {
                 if let Err(e) = self
-                    .handle_raw_envelope(&row.envelope, row.server_delivered_timestamp.max(0) as u64)
+                    .handle_raw_envelope(
+                        &row.envelope,
+                        row.server_delivered_timestamp.max(0) as u64,
+                    )
                     .await
                 {
                     // Log category only: protocol error messages can contain contact UUIDs.
@@ -352,10 +355,13 @@ impl ReceiveLoop {
 
         let to_pni = self.is_addressed_to_pni(&envelope);
         let (local_service_id, mut proto_store) = if to_pni {
-            let pni = self
-                .pni
-                .ok_or(SignalError::Config("PNI envelope arrived without local PNI"))?;
-            (ServiceId::Pni(pni), self.store.protocol_store(AccountKind::Pni))
+            let pni = self.pni.ok_or(SignalError::Config(
+                "PNI envelope arrived without local PNI",
+            ))?;
+            (
+                ServiceId::Pni(pni),
+                self.store.protocol_store(AccountKind::Pni),
+            )
         } else {
             (
                 ServiceId::Aci(self.aci),
@@ -376,10 +382,13 @@ impl ReceiveLoop {
             )) {
                 Ok(Some(dec)) => dec,
                 Ok(None) => return Ok(()),
-                Err(SignalError::Undecryptable { ref source, ref info })
-                    if is_resendable_protocol_error(source) =>
-                {
-                    log::warn!("Undecryptable envelope (resendable protocol error); requesting resend");
+                Err(SignalError::Undecryptable {
+                    ref source,
+                    ref info,
+                }) if is_resendable_protocol_error(source) => {
+                    log::warn!(
+                        "Undecryptable envelope (resendable protocol error); requesting resend"
+                    );
                     self.events.on_undecryptable((**info).clone());
                     return Ok(());
                 }
@@ -400,8 +409,8 @@ impl ReceiveLoop {
         let sender_device_id = decrypted.sender_device_id;
 
         if let Some(skdm_bytes) = content.sender_key_distribution_message.as_deref() {
-            let skdm = SenderKeyDistributionMessage::try_from(skdm_bytes)
-                .map_err(SignalError::from)?;
+            let skdm =
+                SenderKeyDistributionMessage::try_from(skdm_bytes).map_err(SignalError::from)?;
             let remote_addr = ProtocolAddress::new(sender_aci_str.clone(), sender_device_id);
             let mut aci_store = self.store.protocol_store(AccountKind::Aci);
             let _session_guard = self.store.session_lock()?;
@@ -430,7 +439,8 @@ impl ReceiveLoop {
 
         if let Some(content::Content::TypingMessage(tm)) = content.content.as_ref() {
             let started = tm.action() == typing_message::Action::Started;
-            if let Some(tid) = self.resolve_typing_thread(&sender_aci_str, tm.group_id.as_deref())?
+            if let Some(tid) =
+                self.resolve_typing_thread(&sender_aci_str, tm.group_id.as_deref())?
             {
                 self.events.on_typing(tid, started);
             }
@@ -455,9 +465,8 @@ impl ReceiveLoop {
                 );
             }
             Some(content::Content::CallMessage(cm)) => {
-                let age_seconds = server_delivered_timestamp
-                    .saturating_sub(decrypted.server_timestamp)
-                    / 1000;
+                let age_seconds =
+                    server_delivered_timestamp.saturating_sub(decrypted.server_timestamp) / 1000;
                 self.events.on_call_signaling(IncomingCallSignaling {
                     sender_aci: sender_aci_str,
                     sender_device_id: u32::from(sender_device_id),

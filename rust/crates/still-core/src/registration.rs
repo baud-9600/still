@@ -217,7 +217,9 @@ pub async fn promote_to_primary(
     let mut res = attempt(None).await;
     if matches!(
         res,
-        Err(RequestError::Other(RegisterAccountError::RegistrationLock(_)))
+        Err(RequestError::Other(RegisterAccountError::RegistrationLock(
+            _
+        )))
     ) {
         let lock_token = Zeroizing::new(hex::encode(svr.derive_registration_lock()));
         res = attempt(Some((*lock_token).clone())).await;
@@ -332,9 +334,9 @@ impl SignUpSession {
             Err(RequestError::Other(_)) => {
                 SignUpStep::Failed("Signal did not accept that number.".to_owned())
             }
-            Err(_) => {
-                SignUpStep::Failed("No connection to Signal. Check the network and try again.".to_owned())
-            }
+            Err(_) => SignUpStep::Failed(
+                "No connection to Signal. Check the network and try again.".to_owned(),
+            ),
         }
     }
 
@@ -348,9 +350,9 @@ impl SignUpSession {
             Err(RequestError::Other(_)) => {
                 SignUpStep::Failed("Signal did not accept the captcha. Try it again.".to_owned())
             }
-            Err(_) => {
-                SignUpStep::Failed("No connection to Signal. Check the network and try again.".to_owned())
-            }
+            Err(_) => SignUpStep::Failed(
+                "No connection to Signal. Check the network and try again.".to_owned(),
+            ),
         }
     }
 
@@ -378,9 +380,9 @@ impl SignUpSession {
                 SignUpStep::Failed("Too many tries. Wait a while.".to_owned())
             }
             Err(RequestError::Other(_)) => SignUpStep::Failed("That code is not right.".to_owned()),
-            Err(_) => {
-                SignUpStep::Failed("No connection to Signal. Check the network and try again.".to_owned())
-            }
+            Err(_) => SignUpStep::Failed(
+                "No connection to Signal. Check the network and try again.".to_owned(),
+            ),
         }
     }
 
@@ -462,9 +464,9 @@ impl SignUpSession {
             .await
         {
             Ok(()) => SignUpStep::EnterCode,
-            Err(RequestError::RetryLater(_)) => SignUpStep::Failed(
-                "Signal asks to wait before sending another code.".to_owned(),
-            ),
+            Err(RequestError::RetryLater(_)) => {
+                SignUpStep::Failed("Signal asks to wait before sending another code.".to_owned())
+            }
             Err(RequestError::Other(RequestVerificationCodeError::NotReadyForVerification(_))) => {
                 SignUpStep::Captcha
             }
@@ -479,9 +481,9 @@ impl SignUpSession {
             Err(RequestError::Other(_)) => {
                 SignUpStep::Failed("Signal could not send a code.".to_owned())
             }
-            Err(_) => {
-                SignUpStep::Failed("No connection to Signal. Check the network and try again.".to_owned())
-            }
+            Err(_) => SignUpStep::Failed(
+                "No connection to Signal. Check the network and try again.".to_owned(),
+            ),
         }
     }
 
@@ -707,9 +709,7 @@ pub async fn restore_with_pin_post_registration(
                 Err("No tries left. The PIN store is locked.".to_owned())
             }
         }
-        Svr2RestoreOutcome::Missing => {
-            Err("Signal has no PIN stored for this account.".to_owned())
-        }
+        Svr2RestoreOutcome::Missing => Err("Signal has no PIN stored for this account.".to_owned()),
         Svr2RestoreOutcome::NetworkError(_) => {
             Err("No connection to Signal. Try again.".to_owned())
         }

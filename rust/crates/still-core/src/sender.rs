@@ -92,8 +92,8 @@ impl SendQueue {
             .ok_or(SignalError::Config("SendQueue: store missing ACI"))?;
         let dev_u8 = u8::try_from(dev_u32)
             .map_err(|_| SignalError::Config("SendQueue: device_id out of range"))?;
-        let self_device_id =
-            DeviceId::new(dev_u8).map_err(|_| SignalError::Config("SendQueue: invalid device_id"))?;
+        let self_device_id = DeviceId::new(dev_u8)
+            .map_err(|_| SignalError::Config("SendQueue: invalid device_id"))?;
 
         Ok(Self {
             store,
@@ -184,7 +184,10 @@ impl SendQueue {
         unauth_ws: Option<&ChatConnection>,
         row: &MessageRow,
     ) -> SendAttempt {
-        let thread = match self.store.with_conn(|conn| ChatDao::new(conn).thread(row.thread_id)) {
+        let thread = match self
+            .store
+            .with_conn(|conn| ChatDao::new(conn).thread(row.thread_id))
+        {
             Ok(Some(t)) => t,
             Ok(None) => {
                 log::warn!("Send failed: missing thread row");
@@ -321,7 +324,9 @@ impl SendQueue {
         let sent_ts = dm.timestamp.unwrap_or_else(|| now_millis() as u64);
         let content = wrap_data_or_edit(dm.take_or_clone(), edit_of);
         let outcome = self
-            .send_to_recipient(auth_ws, unauth_ws, target_aci, sent_ts, &content, false, true)
+            .send_to_recipient(
+                auth_ws, unauth_ws, target_aci, sent_ts, &content, false, true,
+            )
             .await;
 
         if outcome == SendAttempt::Sent {
@@ -415,7 +420,9 @@ impl SendQueue {
             recipients.len()
         );
         if sent_count > 0 {
-            let _ = self.send_sent_transcript_sync(auth_ws, None, dm, edit_of).await;
+            let _ = self
+                .send_sent_transcript_sync(auth_ws, None, dm, edit_of)
+                .await;
             SendAttempt::Sent
         } else if all_retryable {
             SendAttempt::RetryLater
@@ -516,7 +523,8 @@ impl SendQueue {
         let Some((thread, target_ts, author_aci, remove)) = info else {
             return Ok(());
         };
-        let mut dm = self.base_data_message(now_millis() as u64, thread.expire_timer.max(0) as u32)?;
+        let mut dm =
+            self.base_data_message(now_millis() as u64, thread.expire_timer.max(0) as u32)?;
         let author_parsed = parse_aci(Some(&author_aci), None);
         dm.reaction = Some(data_message::Reaction {
             emoji: Some(emoji.to_owned()),
@@ -895,11 +903,7 @@ impl SendQueue {
     /// Archives a broken session and sends a `PlaintextContent(DecryptionErrorMessage)` retry receipt
     /// asking the sender to resend an undecryptable envelope (works for both Sealed Sender and
     /// unsealed envelopes).
-    pub async fn request_resend(
-        &self,
-        auth_ws: &ChatConnection,
-        info: &UndecryptableEnvelope,
-    ) {
+    pub async fn request_resend(&self, auth_ws: &ChatConnection, info: &UndecryptableEnvelope) {
         let ServiceId::Aci(sender_aci) = info.sender_service_id else {
             return;
         };
@@ -996,7 +1000,9 @@ impl SendQueue {
         if let Some(ratchet_key) = dem.ratchet_key()
             && let Ok(_guard) = self.store.session_lock()
             && let Ok(Some(rec)) = proto_store.load_session_record(&addr)
-            && rec.current_ratchet_key_matches(ratchet_key).unwrap_or(false)
+            && rec
+                .current_ratchet_key_matches(ratchet_key)
+                .unwrap_or(false)
         {
             let _ = proto_store.archive_session(&addr);
         }
@@ -1015,7 +1021,9 @@ impl SendQueue {
             return;
         };
         let res = self
-            .send_to_recipient(auth_ws, unauth_ws, target_aci, orig_ts, &content, false, true)
+            .send_to_recipient(
+                auth_ws, unauth_ws, target_aci, orig_ts, &content, false, true,
+            )
             .await;
         log::info!("Answered resend request: {res:?}");
     }
@@ -1134,56 +1142,55 @@ impl SendQueue {
                 }
             }
 
-            let outcome = if let (Some(uconn), Some((access_key, cert))) =
-                (unauth_ws, try_sealed.as_ref())
-            {
-                match self.encrypt_sealed_for_devices(&target_str, &devices, cert, &padded) {
-                    Ok(batch) => {
-                        send_sealed_message(
-                            uconn,
-                            target_sid,
-                            timestamp_ms,
-                            batch,
-                            *access_key,
-                            online_only,
-                            urgent,
-                        )
-                        .await
+            let outcome =
+                if let (Some(uconn), Some((access_key, cert))) = (unauth_ws, try_sealed.as_ref()) {
+                    match self.encrypt_sealed_for_devices(&target_str, &devices, cert, &padded) {
+                        Ok(batch) => {
+                            send_sealed_message(
+                                uconn,
+                                target_sid,
+                                timestamp_ms,
+                                batch,
+                                *access_key,
+                                online_only,
+                                urgent,
+                            )
+                            .await
+                        }
+                        Err(SessionSetupError::UntrustedIdentity(key)) => {
+                            self.remember_pending_identity(&target_str, &key);
+                            return SendAttempt::Failed;
+                        }
+                        Err(SessionSetupError::SessionMissing) => continue,
+                        Err(err) => {
+                            log::warn!("Sealed encrypt failed: {}", setup_err_kind(&err));
+                            return SendAttempt::Failed;
+                        }
                     }
-                    Err(SessionSetupError::UntrustedIdentity(key)) => {
-                        self.remember_pending_identity(&target_str, &key);
-                        return SendAttempt::Failed;
+                } else {
+                    match self.encrypt_unsealed_for_devices(&target_str, &devices, &padded) {
+                        Ok(batch) => {
+                            send_unsealed_message(
+                                auth_ws,
+                                target_sid,
+                                timestamp_ms,
+                                &batch,
+                                online_only,
+                                urgent,
+                            )
+                            .await
+                        }
+                        Err(SessionSetupError::UntrustedIdentity(key)) => {
+                            self.remember_pending_identity(&target_str, &key);
+                            return SendAttempt::Failed;
+                        }
+                        Err(SessionSetupError::SessionMissing) => continue,
+                        Err(err) => {
+                            log::warn!("Unsealed encrypt failed: {}", setup_err_kind(&err));
+                            return SendAttempt::Failed;
+                        }
                     }
-                    Err(SessionSetupError::SessionMissing) => continue,
-                    Err(err) => {
-                        log::warn!("Sealed encrypt failed: {}", setup_err_kind(&err));
-                        return SendAttempt::Failed;
-                    }
-                }
-            } else {
-                match self.encrypt_unsealed_for_devices(&target_str, &devices, &padded) {
-                    Ok(batch) => {
-                        send_unsealed_message(
-                            auth_ws,
-                            target_sid,
-                            timestamp_ms,
-                            &batch,
-                            online_only,
-                            urgent,
-                        )
-                        .await
-                    }
-                    Err(SessionSetupError::UntrustedIdentity(key)) => {
-                        self.remember_pending_identity(&target_str, &key);
-                        return SendAttempt::Failed;
-                    }
-                    Err(SessionSetupError::SessionMissing) => continue,
-                    Err(err) => {
-                        log::warn!("Unsealed encrypt failed: {}", setup_err_kind(&err));
-                        return SendAttempt::Failed;
-                    }
-                }
-            };
+                };
 
             match outcome {
                 SendApiOutcome::Accepted => return SendAttempt::Sent,
@@ -1283,7 +1290,10 @@ impl SendQueue {
                 if now_millis() < self.no_linked_devices_until_ms.load(Ordering::Relaxed) {
                     return SendAttempt::Sent;
                 }
-                match self.establish_sessions(auth_ws, None, self_sid, None, None).await {
+                match self
+                    .establish_sessions(auth_ws, None, self_sid, None, None)
+                    .await
+                {
                     Ok(established) => {
                         devices = established
                             .into_iter()
@@ -1325,8 +1335,7 @@ impl SendQueue {
                 }
             }
 
-            let batch = match self.encrypt_unsealed_for_devices(&self_str, &devices, &padded)
-            {
+            let batch = match self.encrypt_unsealed_for_devices(&self_str, &devices, &padded) {
                 Ok(b) => b,
                 Err(SessionSetupError::SessionMissing) => continue,
                 Err(err) => {
@@ -1337,7 +1346,10 @@ impl SendQueue {
 
             match send_sync_message(auth_ws, timestamp_ms, &batch, urgent).await {
                 SendApiOutcome::Accepted => {
-                    log::info!("Sync message accepted for {} linked device(s)", devices.len());
+                    log::info!(
+                        "Sync message accepted for {} linked device(s)",
+                        devices.len()
+                    );
                     return SendAttempt::Sent;
                 }
                 SendApiOutcome::MismatchedDevices(mismatch) => {
@@ -1484,7 +1496,8 @@ impl SendQueue {
                     }
                 })?;
 
-        let local_addr = ProtocolAddress::new(self.self_aci.service_id_string(), self.self_device_id);
+        let local_addr =
+            ProtocolAddress::new(self.self_aci.service_id_string(), self.self_device_id);
         let mut sess_store = self.store.protocol_store(AccountKind::Aci);
         let mut id_store = self.store.protocol_store(AccountKind::Aci);
         let mut rng = rand::rng();
@@ -1666,7 +1679,8 @@ impl SendQueue {
             .store
             .session_lock()
             .map_err(|_| SessionSetupError::Fatal)?;
-        let local_addr = ProtocolAddress::new(self.self_aci.service_id_string(), self.self_device_id);
+        let local_addr =
+            ProtocolAddress::new(self.self_aci.service_id_string(), self.self_device_id);
         let mut sess_store = self.store.protocol_store(AccountKind::Aci);
         let mut id_store = self.store.protocol_store(AccountKind::Aci);
         let mut rng = rand::rng();

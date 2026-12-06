@@ -155,7 +155,8 @@ impl Directory {
             .map(|id| id.raw.clone())
             .collect();
 
-        let record_ikm = (!manifest.record_ikm.is_empty()).then_some(manifest.record_ikm.as_slice());
+        let record_ikm =
+            (!manifest.record_ikm.is_empty()).then_some(manifest.record_ikm.as_slice());
         let records =
             read_storage_records(&self.transport, &auth, &storage_key, record_ikm, raw_keys)
                 .await?;
@@ -198,7 +199,10 @@ impl Directory {
                     | SignalError::Transport(_)
                     | SignalError::Connect(_)),
                 ) => {
-                    log::debug!("transient profile fetch error: {}", signal_error_category(e));
+                    log::debug!(
+                        "transient profile fetch error: {}",
+                        signal_error_category(e)
+                    );
                     // Do not stamp profileFetchedAt for transient network/429 failures.
                     if matches!(e, SignalError::RateLimited(_)) {
                         break;
@@ -292,7 +296,12 @@ impl Directory {
         };
 
         let member_count = state.members.len();
-        apply_group_state(&self.store, thread.id, &self_aci.service_id_string(), &state)?;
+        apply_group_state(
+            &self.store,
+            thread.id,
+            &self_aci.service_id_string(),
+            &state,
+        )?;
         log::info!("Fetched group state ({member_count} members)");
         Ok(())
     }
@@ -341,13 +350,8 @@ impl Directory {
             .digest
             .as_deref()
             .ok_or(SignalError::Crypto("contacts pointer missing digest"))?;
-        let ciphertext = download_cdn_object(
-            &self.transport,
-            cdn_number,
-            &remote_id,
-            MAX_CONTACTS_SIZE,
-        )
-        .await?;
+        let ciphertext =
+            download_cdn_object(&self.transport, cdn_number, &remote_id, MAX_CONTACTS_SIZE).await?;
         let plaintext = decrypt_attachment(
             &ciphertext,
             key_material,
@@ -428,7 +432,10 @@ impl Directory {
                 archived: false,
             })
         })?;
-        if let Some(thread) = self.store.with_conn(|c| ChatDao::new(c).thread(thread_id))? {
+        if let Some(thread) = self
+            .store
+            .with_conn(|c| ChatDao::new(c).thread(thread_id))?
+        {
             let _ = self.fetch_group(auth_ws, &thread, self_aci, self_pni).await;
         }
         log::info!("Created group v2");
@@ -490,8 +497,8 @@ impl Directory {
             .store
             .with_conn(|conn| Ok(ChatDao::new(conn).recipient(member_id)?.and_then(|r| r.aci)))?
             .ok_or(SignalError::Config("member has no ACI"))?;
-        let aci = parse_aci(Some(&aci_str), None)
-            .ok_or(SignalError::Config("invalid member ACI"))?;
+        let aci =
+            parse_aci(Some(&aci_str), None).ok_or(SignalError::Config("invalid member ACI"))?;
         self.patch_group_with(auth_ws, thread_id, move |params, version, _| {
             Ok(build_remove_members_actions(params, version, &[aci]))
         })
@@ -524,7 +531,10 @@ impl Directory {
         F: FnOnce(&GroupSecretParams, u32, Aci) -> still_signal::Result<gp::group_change::Actions>,
     {
         let (self_aci, self_pni, _) = self.self_group_creds()?;
-        if let Some(t) = self.store.with_conn(|c| ChatDao::new(c).thread(thread_id))? {
+        if let Some(t) = self
+            .store
+            .with_conn(|c| ChatDao::new(c).thread(thread_id))?
+        {
             let _ = self.fetch_group(auth_ws, &t, self_aci, self_pni).await;
         }
         let (thread, former_members) = self.store.with_conn(|conn| {
@@ -574,16 +584,12 @@ impl Directory {
     fn self_group_creds(&self) -> Result<(Aci, Pni, [u8; 32])> {
         let (aci_s, pni_s, pk_b) = self.store.with_conn(|conn| {
             let acct = AccountDao::new(conn);
-            Ok((
-                acct.aci()?,
-                acct.pni()?,
-                acct.get_bytes(keys::PROFILE_KEY)?,
-            ))
+            Ok((acct.aci()?, acct.pni()?, acct.get_bytes(keys::PROFILE_KEY)?))
         })?;
-        let aci = parse_aci(aci_s.as_deref(), None)
-            .ok_or(SignalError::Config("account missing ACI"))?;
-        let pni = parse_pni(pni_s.as_deref(), None)
-            .ok_or(SignalError::Config("account missing PNI"))?;
+        let aci =
+            parse_aci(aci_s.as_deref(), None).ok_or(SignalError::Config("account missing ACI"))?;
+        let pni =
+            parse_pni(pni_s.as_deref(), None).ok_or(SignalError::Config("account missing PNI"))?;
         let pk: [u8; 32] = pk_b
             .as_deref()
             .and_then(|b| b.as_slice().try_into().ok())

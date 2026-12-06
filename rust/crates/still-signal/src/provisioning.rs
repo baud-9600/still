@@ -18,8 +18,7 @@ use libsignal_core::{Aci, DeviceId};
 use libsignal_net::chat::ChatConnection;
 use libsignal_net_chat::api::Auth;
 use libsignal_protocol::{
-    GenericSignedPreKey, IdentityKeyPair, KeyPair, KyberPreKeyRecord, PublicKey,
-    SignedPreKeyRecord,
+    GenericSignedPreKey, IdentityKeyPair, KeyPair, KyberPreKeyRecord, PublicKey, SignedPreKeyRecord,
 };
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
@@ -63,7 +62,9 @@ pub fn decrypt_provision_envelope(
         .public_key
         .as_deref()
         .filter(|b| !b.is_empty())
-        .ok_or(SignalError::Crypto("provisioning envelope missing public key"))?;
+        .ok_or(SignalError::Crypto(
+            "provisioning envelope missing public key",
+        ))?;
     let body = envelope
         .body
         .as_deref()
@@ -71,7 +72,9 @@ pub fn decrypt_provision_envelope(
         .ok_or(SignalError::Crypto("provisioning envelope body too short"))?;
 
     if body[0] != PROVISION_VERSION {
-        return Err(SignalError::Crypto("unsupported provisioning envelope version"));
+        return Err(SignalError::Crypto(
+            "unsupported provisioning envelope version",
+        ));
     }
 
     let iv: [u8; IV_LEN] = body[1..1 + IV_LEN]
@@ -82,7 +85,11 @@ pub fn decrypt_provision_envelope(
     let ciphertext = &body[1 + IV_LEN..body.len() - MAC_LEN];
 
     let primary_pub = PublicKey::deserialize(primary_pub_bytes)?;
-    let shared_secret = Zeroizing::new(secondary_identity.private_key().calculate_agreement(&primary_pub)?);
+    let shared_secret = Zeroizing::new(
+        secondary_identity
+            .private_key()
+            .calculate_agreement(&primary_pub)?,
+    );
 
     let hk = Hkdf::<Sha256>::new(None, &shared_secret);
     let mut derived = Zeroizing::new([0u8; 64]);
@@ -159,7 +166,10 @@ pub fn encrypt_device_name(name: &[u8], aci_identity: &IdentityKeyPair) -> Resul
             .calculate_agreement(aci_identity.public_key())?,
     );
     let synthetic_iv = compute_synthetic_iv(&master_secret, name);
-    let cipher_key = Zeroizing::new(compute_device_name_cipher_key(&master_secret, &synthetic_iv));
+    let cipher_key = Zeroizing::new(compute_device_name_cipher_key(
+        &master_secret,
+        &synthetic_iv,
+    ));
 
     let mut ciphertext = name.to_vec();
     let mut ctr = Aes256Ctr32::from_key(&*cipher_key, &[0u8; 12], 0)
@@ -202,7 +212,10 @@ pub fn decrypt_device_name(
             .private_key()
             .calculate_agreement(&ephemeral_pub)?,
     );
-    let cipher_key = Zeroizing::new(compute_device_name_cipher_key(&master_secret, &synthetic_iv));
+    let cipher_key = Zeroizing::new(compute_device_name_cipher_key(
+        &master_secret,
+        &synthetic_iv,
+    ));
 
     let mut plaintext = Zeroizing::new(ciphertext.to_vec());
     let mut ctr = Aes256Ctr32::from_key(&*cipher_key, &[0u8; 12], 0)
@@ -229,7 +242,10 @@ fn compute_synthetic_iv(master_secret: &[u8], plaintext: &[u8]) -> [u8; SYNTHETI
     out
 }
 
-fn compute_device_name_cipher_key(master_secret: &[u8], synthetic_iv: &[u8; SYNTHETIC_IV_LEN]) -> [u8; 32] {
+fn compute_device_name_cipher_key(
+    master_secret: &[u8],
+    synthetic_iv: &[u8; SYNTHETIC_IV_LEN],
+) -> [u8; 32] {
     let mut key_mac = HmacSha256::new_from_slice(master_secret).expect("valid key");
     key_mac.update(b"cipher");
     let cipher_key_key = Zeroizing::new(key_mac.finalize().into_bytes());
@@ -541,7 +557,9 @@ pub async fn fetch_provisioning_code(auth_ws: &ChatConnection) -> Result<String>
     let parsed: ProvisioningCodeResponse = serde_json::from_slice(&reply.body)
         .map_err(|e| SignalError::Transport(format!("parse provisioning code: {e}")))?;
     if parsed.verification_code.is_empty() {
-        return Err(SignalError::Transport("empty provisioning verification code".into()));
+        return Err(SignalError::Transport(
+            "empty provisioning verification code".into(),
+        ));
     }
     Ok(parsed.verification_code)
 }
@@ -560,7 +578,10 @@ pub async fn send_provisioning_message(
         http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    let path = format!("/v1/provisioning/{}", encode_path_segment(device_identifier));
+    let path = format!(
+        "/v1/provisioning/{}",
+        encode_path_segment(device_identifier)
+    );
     SignalTransport::ws_request(
         auth_ws,
         Method::PUT,

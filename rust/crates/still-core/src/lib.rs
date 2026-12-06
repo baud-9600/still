@@ -202,9 +202,19 @@ mod tests {
         let pool = AccountEntropyPool::generate(&mut rng);
         ProvisionMessage {
             aci: Some(aci.service_id_string()),
-            aci_binary: Some(libsignal_core::ServiceId::from(aci).raw_uuid().as_bytes().to_vec()),
+            aci_binary: Some(
+                libsignal_core::ServiceId::from(aci)
+                    .raw_uuid()
+                    .as_bytes()
+                    .to_vec(),
+            ),
             pni: Some(pni.service_id_string()),
-            pni_binary: Some(libsignal_core::ServiceId::from(pni).raw_uuid().as_bytes().to_vec()),
+            pni_binary: Some(
+                libsignal_core::ServiceId::from(pni)
+                    .raw_uuid()
+                    .as_bytes()
+                    .to_vec(),
+            ),
             number: Some(number.into()),
             provisioning_code: Some("654321".into()),
             aci_identity_key_public: Some(aci_id.identity_key().serialize().to_vec()),
@@ -276,10 +286,19 @@ mod tests {
                 let acct = AccountDao::new(conn);
                 assert!(acct.is_linked()?);
                 assert_eq!(acct.device_id()?, 2);
-                assert_eq!(acct.aci()?.as_deref(), Some(aci.service_id_string().as_str()));
-                assert_eq!(acct.pni()?.as_deref(), Some(pni.service_id_string().as_str()));
+                assert_eq!(
+                    acct.aci()?.as_deref(),
+                    Some(aci.service_id_string().as_str())
+                );
+                assert_eq!(
+                    acct.pni()?.as_deref(),
+                    Some(pni.service_id_string().as_str())
+                );
                 assert!(acct.master_key()?.is_some());
-                assert_eq!(acct.get_bytes(keys::HISTORY_EPHEMERAL_KEY)?.unwrap().len(), 32);
+                assert_eq!(
+                    acct.get_bytes(keys::HISTORY_EPHEMERAL_KEY)?.unwrap().len(),
+                    32
+                );
 
                 // Stale session wiped, existing chat preserved.
                 let sess_count: i64 =
@@ -343,7 +362,10 @@ mod tests {
             },
             StorageRecord {
                 record: Some(storage_record::Record::Contact(ContactRecord {
-                    aci_binary: libsignal_core::ServiceId::from(bob_aci).raw_uuid().as_bytes().to_vec(),
+                    aci_binary: libsignal_core::ServiceId::from(bob_aci)
+                        .raw_uuid()
+                        .as_bytes()
+                        .to_vec(),
                     system_given_name: "Bob".into(),
                     blocked: true,
                     ..Default::default()
@@ -398,14 +420,18 @@ mod tests {
                 assert_eq!(alice.name.as_deref(), Some("Ali Nick"));
                 assert_eq!(alice.profile_name.as_deref(), Some("Alice Profile"));
                 assert_eq!(alice.e164.as_deref(), Some("+15551112222"));
-                let alice_thread = dao.thread_by_recipient(alice.id)?.expect("alice pinned thread");
+                let alice_thread = dao
+                    .thread_by_recipient(alice.id)?
+                    .expect("alice pinned thread");
                 assert!(alice_thread.pinned);
 
                 let bob = dao
                     .recipient_by_aci(&bob_aci.service_id_string())?
                     .expect("bob stored");
                 assert_eq!(bob.name.as_deref(), Some("Bob"));
-                let bob_thread = dao.thread_by_recipient(bob.id)?.expect("blocked thread created");
+                let bob_thread = dao
+                    .thread_by_recipient(bob.id)?
+                    .expect("blocked thread created");
                 assert!(bob_thread.blocked);
 
                 let group_thread = dao.thread_by_group(&expected_gid)?.expect("group thread");
@@ -436,7 +462,13 @@ mod tests {
         let bob_pni_id = IdentityKeyPair::generate(&mut rng);
 
         let alice_prep = prepare_secondary_link(
-            &make_provision_message(alice_aci, alice_pni, "+15550000001", &alice_id, &alice_pni_id),
+            &make_provision_message(
+                alice_aci,
+                alice_pni,
+                "+15550000001",
+                &alice_id,
+                &alice_pni_id,
+            ),
             "Alice",
         )
         .unwrap();
@@ -485,7 +517,8 @@ mod tests {
         )
         .unwrap();
 
-        let alice_addr = ProtocolAddress::new(alice_aci.service_id_string(), DeviceId::new(1).unwrap());
+        let alice_addr =
+            ProtocolAddress::new(alice_aci.service_id_string(), DeviceId::new(1).unwrap());
         let bob_addr = ProtocolAddress::new(bob_aci.service_id_string(), DeviceId::new(1).unwrap());
 
         let mut alice_sess = alice_store.protocol_store(AccountKind::Aci);
@@ -694,9 +727,10 @@ mod tests {
         // 3) Alice sends a SenderKeyDistributionMessage followed by a SenderKey sealed group message.
         let dist_id = uuid::Uuid::from_bytes([0x55; 16]);
         let mut alice_sk = alice_store.protocol_store(AccountKind::Aci);
-        let skdm = create_sender_key_distribution_message(&alice_addr, dist_id, &mut alice_sk, &mut rng)
-            .await
-            .unwrap();
+        let skdm =
+            create_sender_key_distribution_message(&alice_addr, dist_id, &mut alice_sk, &mut rng)
+                .await
+                .unwrap();
         let skdm_content = Content {
             sender_key_distribution_message: Some(skdm.serialized().to_vec()),
             ..Default::default()
@@ -750,9 +784,10 @@ mod tests {
             None,
         )
         .unwrap();
-        let sealed_group = sealed_sender_encrypt_from_usmc(&bob_addr, &usmc, &alice_ident, &mut rng)
-            .await
-            .unwrap();
+        let sealed_group =
+            sealed_sender_encrypt_from_usmc(&bob_addr, &usmc, &alice_ident, &mut rng)
+                .await
+                .unwrap();
         let env_group = Envelope {
             r#type: Some(envelope::Type::UnidentifiedSender as i32),
             server_timestamp: Some(sent_ts_1 + 50),
@@ -848,7 +883,10 @@ mod tests {
         .enumerate()
         {
             receive_loop
-                .enqueue_envelope(&env.encode_to_vec(), (sent_ts_1 + 10 + i as u64 * 10) as i64)
+                .enqueue_envelope(
+                    &env.encode_to_vec(),
+                    (sent_ts_1 + 10 + i as u64 * 10) as i64,
+                )
                 .unwrap();
         }
         assert_eq!(receive_loop.drain_cache().await.unwrap(), 8);
@@ -1031,11 +1069,8 @@ mod tests {
             rand::Rng::random::<u64>(&mut rand::rng())
         ));
         let transport = Arc::new(SignalTransport::production().unwrap());
-        let mgr = crate::attachments::AttachmentManager::new(
-            store.clone(),
-            transport,
-            att_dir.clone(),
-        );
+        let mgr =
+            crate::attachments::AttachmentManager::new(store.clone(), transport, att_dir.clone());
 
         let (att_img, att_long, msg_long_id) = store
             .with_conn(|conn| {
@@ -1137,12 +1172,19 @@ mod tests {
             .unwrap()
         );
         let stored_path = store
-            .with_conn(|conn| Ok(ChatDao::new(conn).attachment(att_img.id)?.unwrap().local_path))
+            .with_conn(|conn| {
+                Ok(ChatDao::new(conn)
+                    .attachment(att_img.id)?
+                    .unwrap()
+                    .local_path)
+            })
             .unwrap()
             .expect("vault path recorded");
         let on_disk = std::fs::read(&stored_path).unwrap();
         assert!(!on_disk.windows(10).any(|w| w == b"TOP-SECRET"));
-        let roundtrip = mgr.read_attachment_bytes(std::path::Path::new(&stored_path)).unwrap();
+        let roundtrip = mgr
+            .read_attachment_bytes(std::path::Path::new(&stored_path))
+            .unwrap();
         assert_eq!(roundtrip.as_slice(), img_secret);
 
         // 2) Long text `text/x-signal-plain` -> inlined into `message.body` and attachment row deleted.
@@ -1221,7 +1263,9 @@ mod tests {
         let mut contact = Vec::new();
         f_bytes(
             1,
-            libsignal_core::ServiceId::from(alice_aci).raw_uuid().as_bytes(),
+            libsignal_core::ServiceId::from(alice_aci)
+                .raw_uuid()
+                .as_bytes(),
             &mut contact,
         );
         f_varint(4, 15559990000, &mut contact);
@@ -1262,7 +1306,13 @@ mod tests {
         f_bytes(4, &item, &mut frame_item);
 
         let archive = still_signal::backup::encrypt_backup_frames(
-            &[frame_info, frame_r_self, frame_r_alice, frame_chat, frame_item],
+            &[
+                frame_info,
+                frame_r_self,
+                frame_r_alice,
+                frame_chat,
+                frame_item,
+            ],
             &secrets,
         )
         .unwrap();
@@ -1343,8 +1393,14 @@ mod tests {
             .with_conn(|conn| {
                 let acct = AccountDao::new(conn);
                 assert_eq!(acct.device_id()?, 1);
-                assert_eq!(acct.get_string(keys::PIN_RESTORE_OFFERED)?.as_deref(), Some("true"));
-                assert_eq!(acct.get_string(keys::PENDING_NAME)?.as_deref(), Some("Still User"));
+                assert_eq!(
+                    acct.get_string(keys::PIN_RESTORE_OFFERED)?.as_deref(),
+                    Some("true")
+                );
+                assert_eq!(
+                    acct.get_string(keys::PENDING_NAME)?.as_deref(),
+                    Some("Still User")
+                );
                 Ok(())
             })
             .unwrap();
@@ -1423,7 +1479,11 @@ mod tests {
                     kind: 0,
                     revision_at: None,
                 })?;
-                let k = format!("{}{}", keys::PENDING_IDENTITY_PREFIX, remote_aci.service_id_string());
+                let k = format!(
+                    "{}{}",
+                    keys::PENDING_IDENTITY_PREFIX,
+                    remote_aci.service_id_string()
+                );
                 AccountDao::new(conn).put_bytes(&k, &new_remote_id.identity_key().serialize())?;
                 Ok((tid, mid))
             })
@@ -1434,13 +1494,12 @@ mod tests {
             transport,
             std::env::temp_dir(),
         ));
-        let send_q = crate::sender::SendQueue::from_store(
-            store.clone(),
-            att_mgr,
-            Arc::new(DesktopPower),
-        )
-        .unwrap();
-        send_q.approve_identity_and_retry(retry_mid, retry_tid).unwrap();
+        let send_q =
+            crate::sender::SendQueue::from_store(store.clone(), att_mgr, Arc::new(DesktopPower))
+                .unwrap();
+        send_q
+            .approve_identity_and_retry(retry_mid, retry_tid)
+            .unwrap();
         assert_eq!(
             store
                 .protocol_store(AccountKind::Aci)

@@ -3,7 +3,10 @@ use std::env;
 fn main() {
     let src_dir = sqlite3mc_src::source_dir();
     let c_file = src_dir.join(sqlite3mc_src::SOURCE_FILE);
-    assert!(c_file.is_file(), "missing sqlite3mc amalgamation at {c_file:?}");
+    assert!(
+        c_file.is_file(),
+        "missing sqlite3mc amalgamation at {c_file:?}"
+    );
 
     let mut build = cc::Build::new();
     build

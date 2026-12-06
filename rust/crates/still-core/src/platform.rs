@@ -122,7 +122,13 @@ pub trait EventSink: Send + Sync {
     fn on_undecryptable(&self, _info: still_signal::cipher::UndecryptableEnvelope) {}
     fn on_delivered(&self, _sender_aci: String, _sent_at: i64) {}
     fn on_call_signaling(&self, _call: IncomingCallSignaling) {}
-    fn on_resend_request(&self, _sender_aci: String, _device_id: u32, _decryption_error_proto: Vec<u8>) {}
+    fn on_resend_request(
+        &self,
+        _sender_aci: String,
+        _device_id: u32,
+        _decryption_error_proto: Vec<u8>,
+    ) {
+    }
     fn on_contacts_sync(&self, _attachment_pointer_proto: Vec<u8>) {}
     fn on_messages_filed(&self) {}
 }

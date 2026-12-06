@@ -159,8 +159,8 @@ pub fn peer_call_keys(store: &StillStore, remote_aci: &str) -> Result<Option<Cal
     let remote = store
         .protocol_store(AccountKind::Aci)
         .stored_identity_key(remote_aci)?;
-    let local = store
-        .with_conn(|conn| AccountDao::new(conn).identity_key_pair(AccountKind::Aci))?;
+    let local =
+        store.with_conn(|conn| AccountDao::new(conn).identity_key_pair(AccountKind::Aci))?;
 
     let (Some(remote_id), Some(local_pair)) = (remote, local) else {
         return Ok(None);
