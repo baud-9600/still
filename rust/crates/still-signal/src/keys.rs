@@ -11,9 +11,8 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method};
 use libsignal_core::{DeviceId, ServiceId, ServiceIdKind};
 use libsignal_net::chat::ChatConnection;
-use libsignal_net_chat::api::keys::{DeviceSpecifier, GetPreKeysFailure};
 use libsignal_net_chat::api::{Auth, RequestError, Unauth, UserBasedAuthorization};
-use libsignal_net_chat::ws::OverWs;
+use libsignal_net_chat::grpc::keys::{DeviceSpecifier, GetPreKeysFailure};
 use libsignal_protocol::{
     IdentityKey, KyberPreKeyRecord, PreKeyBundle, PreKeyRecord, SenderCertificate,
     SignedPreKeyRecord,
@@ -197,16 +196,11 @@ pub async fn fetch_prekey_bundles(
         None => DeviceSpecifier::AllDevices,
     };
 
-    if let (Some(uconn), Some(key)) = (unauth_ws, access_key) {
-        let res =
-            <Unauth<&ChatConnection> as libsignal_net_chat::api::keys::UnauthenticatedChatApi<
-                OverWs,
-            >>::get_pre_keys(
-                &Unauth(uconn),
-                UserBasedAuthorization::AccessKey(key),
-                target,
-                spec,
-            )
+    if let (Some(uconn), Some(key)) = (unauth_ws, access_key)
+        && let Some(h2) = uconn.shared_h2_connection()
+    {
+        let res = Unauth(h2)
+            .get_pre_keys(UserBasedAuthorization::AccessKey(key), target, spec)
             .await;
         match res {
             Ok(pair) => return Ok(pair),

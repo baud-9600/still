@@ -30,6 +30,7 @@ use libsignal_net::connect_state::{
     ConnectState, ConnectionResources, DefaultConnectorFactory, PreconnectingFactory,
     SUGGESTED_CONNECT_CONFIG, SUGGESTED_TLS_PRECONNECT_LIFETIME,
 };
+use libsignal_net::enclave::AnyEnclaveEndpoint as _;
 use libsignal_net::enclave::{EnclaveEndpoint, IntoAttestedConnection as _, SvrSgx};
 use libsignal_net::env::constants::{CHAT_PROVISIONING_PATH, CHAT_WEBSOCKET_PATH};
 use libsignal_net::env::{Env, StaticIpOrder, UserAgent};
@@ -186,6 +187,7 @@ impl SignalTransport {
             tokio::runtime::Handle::current(),
             pending,
             HashMap::new(),
+            true,
             Box::new(move |evt| match ServerEvent::try_from(evt) {
                 Ok(se) => {
                     let _ = tx.send(se);
@@ -218,6 +220,7 @@ impl SignalTransport {
             tokio::runtime::Handle::current(),
             pending,
             HashMap::new(),
+            true,
             Box::new(move |evt| {
                 if let Ok(se) = ServerEvent::try_from(evt) {
                     let _ = tx.send(se);
@@ -240,6 +243,7 @@ impl SignalTransport {
             tokio::runtime::Handle::current(),
             pending,
             HashMap::new(),
+            true,
             Box::new(move |evt| match ProvisioningEvent::try_from(evt) {
                 Ok(pe) => {
                     let _ = tx.send(pe);
@@ -297,6 +301,7 @@ impl SignalTransport {
             tokio::runtime::Handle::current(),
             pending,
             HashMap::new(),
+            true,
             Box::new(move |evt| {
                 if matches!(evt, libsignal_net::chat::ws::ListenerEvent::Finished(_)) {
                     let _ = on_disconnect.take();
@@ -346,7 +351,7 @@ impl SignalTransport {
                 }),
             mode: DirectOrProxyMode::DirectOnly,
         };
-        let svr_conn = SvrConnection::<SvrSgx>::connect(
+        let svr_conn = SvrConnection::connect(
             resources,
             endpoint.domain_config.connect.service,
             route_provider,

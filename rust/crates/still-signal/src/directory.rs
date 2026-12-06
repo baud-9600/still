@@ -286,7 +286,7 @@ pub async fn fetch_profile_name(
     let path = format!(
         "/v1/profile/{}/{}",
         aci.service_id_string(),
-        version.as_ref()
+        hex::encode(version.as_ref()),
     );
     let reply = SignalTransport::ws_request(
         auth_ws,
@@ -326,7 +326,7 @@ pub async fn fetch_profile_credential(
     let path = format!(
         "/v1/profile/{}/{}/{}?credentialType=expiringProfileKey",
         aci.service_id_string(),
-        version.as_ref(),
+        hex::encode(version.as_ref()),
         req_hex,
     );
     let reply = SignalTransport::ws_request(

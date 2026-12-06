@@ -1,6 +1,6 @@
 //! Signal production service configuration, trust roots, and ZK public parameters.
 //!
-//! Mirrors Kotlin `SignalEnvironment.kt` (matching Signal-Android `v8.35.1` / `libsignal v0.106.1`).
+//! Mirrors Kotlin `SignalEnvironment.kt` (matching Signal-Android `v8.37.3` / `libsignal v0.109.1`).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -9,8 +9,8 @@ use zkgroup::ServerPublicParams;
 
 use crate::{Result, SignalError};
 
-pub const USER_AGENT: &str = "Signal-Android/8.35.1 Still/0.2.1";
-pub const LIBRARIES_UPDATED: &str = "2026-10-27";
+pub const USER_AGENT: &str = "Signal-Android/8.37.3 Still/0.2.1";
+pub const LIBRARIES_UPDATED: &str = "2026-12-06";
 
 pub const CHAT_HTTP_HOST: &str = "chat.signal.org";
 pub const STORAGE_HTTP_HOST: &str = "storage.signal.org";

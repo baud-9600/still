@@ -236,7 +236,7 @@ pub async fn set_versioned_profile_name(
 
     let name_padded_len = if given_name.len() <= 53 { 53 } else { 257 };
     let body = ProfileWriteBody {
-        version: version.as_ref().to_owned(),
+        version: hex::encode(version.as_ref()),
         name: encrypt_profile_field(&profile_key_bytes, given_name, name_padded_len)?,
         about: encrypt_profile_field(&profile_key_bytes, "", 128)?,
         about_emoji: encrypt_profile_field(&profile_key_bytes, "", 32)?,
