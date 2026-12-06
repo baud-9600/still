@@ -6,9 +6,15 @@ import com.kongeskog.still.bridge.ConnectionService
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.IndicationNodeFactory
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -120,23 +126,25 @@ class MainActivity : ComponentActivity() {
         AttachmentMedia.readBytes = client::readAttachmentBytes
         setContent {
             ThemeMMD {
-                var loaded by remember { mutableStateOf(false) }
-                LaunchedEffect(Unit) {
-                    runCatching { client.load() }.onFailure {
-                        Log.e("Still", "Could not open Still store: ${it.javaClass.simpleName}")
+                CompositionLocalProvider(LocalIndication provides NoIndication) {
+                    var loaded by remember { mutableStateOf(false) }
+                    LaunchedEffect(Unit) {
+                        runCatching { client.load() }.onFailure {
+                            Log.e("Still", "Could not open Still store: ${it.javaClass.simpleName}")
+                        }
+                        loaded = true
                     }
-                    loaded = true
-                }
-                val account by client.account.collectAsState()
-                var page by remember { mutableStateOf(Page.Welcome) }
+                    val account by client.account.collectAsState()
+                    var page by remember { mutableStateOf(Page.Welcome) }
 
-                val current = account
-                when {
-                    !loaded -> Unit // one blank white frame while the database opens
-                    current != null -> Chats(client)
-                    page == Page.Link -> Linking(client, onBack = { page = Page.Welcome })
-                    page == Page.Checks -> Checks(onBack = { page = Page.Welcome })
-                    else -> WelcomeScreen(onLink = { page = Page.Link })
+                    val current = account
+                    when {
+                        !loaded -> Unit // one blank white frame while the database opens
+                        current != null -> Chats(client)
+                        page == Page.Link -> Linking(client, onBack = { page = Page.Welcome })
+                        page == Page.Checks -> Checks(onBack = { page = Page.Welcome })
+                        else -> WelcomeScreen(onLink = { page = Page.Link })
+                    }
                 }
             }
         }
@@ -310,9 +318,12 @@ class MainActivity : ComponentActivity() {
             Nav.Threads -> {
                 val connection by client.connection.collectAsState()
                 val history by client.history.collectAsState()
+                val threadItems = remember(threads) {
+                    threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
+                }
                 ConversationListScreen(
                     archived = archived, onArchived = { push(Nav.Archived) },
-                    threads = threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) },
+                    threads = threadItems,
                     // A connection problem matters most, then a running import, then a build that is getting old.
                     status = connection.takeIf { it != "Connected" }?.let(::connectionText) ?: history ?: getString(R.string.app_update_due).takeIf { client.updateDue },
                     onOpen = { push(Nav.Chat(it)) },
@@ -828,6 +839,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        val versionName = remember { packageManager.getPackageInfo(packageName, 0).versionName ?: "" }
         SettingsScreen(
             page,
             SettingsUi(
@@ -838,7 +850,7 @@ class MainActivity : ComponentActivity() {
                 updateDue = client.updateDue, librariesUpdated = client.librariesUpdated,
                 devices = devices, deviceStatus = deviceStatus, deviceBusy = deviceBusy,
                 devicesRefreshing = devicesRefreshing, devicesUpdatedAt = devicesUpdatedAt,
-                version = packageManager.getPackageInfo(packageName, 0).versionName ?: "",
+                version = versionName,
                 readReceipts = settings.readReceipts, typingIndicators = settings.typingIndicators,
                 notifications = settings.notifications, preview = settings.preview.ordinal,
                 ringtoneLabel = when (ringtoneSel.mode) {
@@ -942,4 +954,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+/** Disables Material ripple animations globally so taps snap cleanly on e-ink in a single frame. */
+private object NoIndication : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode = object : Modifier.Node() {}
+    override fun hashCode(): Int = -1
+    override fun equals(other: Any?): Boolean = other === this
 }

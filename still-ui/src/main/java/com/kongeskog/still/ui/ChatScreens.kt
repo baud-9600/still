@@ -186,7 +186,7 @@ fun ConversationScreen(
     conversationKey: Any = title,
     onSend: ((String) -> Unit)?,
 ) {
-    val list = rememberLazyListState()
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = (messages.size - 1).coerceAtLeast(0))
     val scope = rememberCoroutineScope()
     var height by remember { mutableIntStateOf(0) }
     val keyboard = LocalSoftwareKeyboardController.current
