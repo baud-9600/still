@@ -1,0 +1,111 @@
+name: Update Signal Dependencies
+
+on:
+  schedule:
+    # Check weekly on Mondays at 14:00 UTC
+    - cron: "0 14 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-signal-deps
+  cancel-in-progress: false
+
+jobs:
+  update-signal-deps:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check for Signal upstream updates
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/update-signal-deps.py
+
+      - name: Install Rust & native build tools
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev protobuf-compiler
+
+      - name: Setup Rust toolchain
+        if: steps.check.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & target
+        if: steps.check.outputs.changed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-cargo-signal-deps-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-signal-deps-
+
+      - name: Verify Rust workspace (clippy & tests)
+        if: steps.check.outputs.changed == 'true'
+        id: verify
+        continue-on-error: true
+        working-directory: rust
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Create or update Pull Request
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUMMARY: ${{ steps.check.outputs.summary }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          BRANCH="chore/update-signal-deps"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          git add rust/Cargo.toml rust/Cargo.lock signal-bridge/build.gradle.kts rust/crates/still-signal/src/env.rs
+
+          if git diff --cached --quiet; then
+            echo "No staged changes after update."
+            exit 0
+          fi
+
+          if [ "$VERIFY_OUTCOME" = "success" ]; then
+            TITLE="chore: update Signal dependencies"
+            STATUS_LINE="Rust \`cargo clippy\` and \`cargo test --workspace\` passed."
+          else
+            TITLE="chore: update Signal dependencies [needs manual fix]"
+            STATUS_LINE="Rust \`cargo clippy\` / \`cargo test\` failed (likely an upstream \`libsignal\` API change) — see the workflow run logs."
+          fi
+
+          git commit -m "$TITLE"
+          git push --force origin "$BRANCH"
+
+          BODY=$(cat <<EOF
+          Automated Signal dependency update:
+
+          ${SUMMARY}
+
+          ### Verification
+          - ${STATUS_LINE}
+          - Remember to run \`./tools/release-apk.sh\` and smoke-test on device before tagging a release.
+          EOF
+          )
+
+          EXISTING=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh pr edit "$EXISTING" --title "$TITLE" --body "$BODY"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY"
+          fi
