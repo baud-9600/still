@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CARGO_TOML = ROOT / "rust" / "Cargo.toml"
 BRIDGE_GRADLE = ROOT / "signal-bridge" / "build.gradle.kts"
+APP_GRADLE = ROOT / "app" / "build.gradle.kts"
 ENV_RS = ROOT / "rust" / "crates" / "still-signal" / "src" / "env.rs"
 
 SEMVER_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
@@ -104,10 +105,50 @@ def latest_ringrtc_maven_version() -> str:
     return best_str
 
 
+def bump_app_version() -> tuple[str, int]:
+    """Increment patch versionName (X.Y.Z -> X.Y.(Z+1)), versionCode (+1), and USER_AGENT Still/X.Y.Z."""
+    gradle_text = APP_GRADLE.read_text(encoding="utf-8")
+    code_m = re.search(r"(\bversionCode\s*=\s*)(\d+)", gradle_text)
+    name_m = re.search(r'(\bversionName\s*=\s*")(\d+)\.(\d+)\.(\d+)(")', gradle_text)
+    if not (code_m and name_m):
+        raise RuntimeError("Could not parse versionCode / versionName in app/build.gradle.kts")
+
+    old_code = int(code_m.group(2))
+    new_code = old_code + 1
+    old_name = f"{name_m.group(2)}.{name_m.group(3)}.{name_m.group(4)}"
+    new_name = f"{name_m.group(2)}.{name_m.group(3)}.{int(name_m.group(4)) + 1}"
+
+    gradle_text = re.sub(r"(\bversionCode\s*=\s*)\d+", rf"\g<1>{new_code}", gradle_text, count=1)
+    gradle_text = re.sub(
+        r'(\bversionName\s*=\s*")\d+\.\d+\.\d+(")',
+        rf"\g<1>{new_name}\g<2>",
+        gradle_text,
+        count=1,
+    )
+    APP_GRADLE.write_text(gradle_text, encoding="utf-8")
+
+    env_text = ENV_RS.read_text(encoding="utf-8")
+    env_text = env_text.replace(f"Still/{old_name}", f"Still/{new_name}")
+    ENV_RS.write_text(env_text, encoding="utf-8")
+
+    print(f"Bumped app version: {old_name} (code {old_code}) -> {new_name} (code {new_code})")
+    gh_output = os.environ.get("GITHUB_OUTPUT")
+    if gh_output:
+        with open(gh_output, "a", encoding="utf-8") as fh:
+            fh.write(f"version_name={new_name}\n")
+            fh.write(f"version_code={new_code}\n")
+    return new_name, new_code
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Update Signal upstream dependencies in Still.")
     parser.add_argument("--check", action="store_true", help="Report available updates without modifying files.")
+    parser.add_argument("--bump-version", action="store_true", help="Bump patch versionName/versionCode and exit.")
     args = parser.parse_args()
+
+    if args.bump_version:
+        bump_app_version()
+        return 0
 
     cargo_text = CARGO_TOML.read_text(encoding="utf-8")
     gradle_text = BRIDGE_GRADLE.read_text(encoding="utf-8")

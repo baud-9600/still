@@ -29,7 +29,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 tools/update-signal-deps.py
 
-      - name: Install Rust & native build tools
+      - name: Install native build dependencies
         if: steps.check.outputs.changed == 'true'
         run: |
           sudo apt-get update
@@ -39,7 +39,8 @@ jobs:
         if: steps.check.outputs.changed == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
+          targets: aarch64-linux-android
 
       - name: Cache Cargo registry & target
         if: steps.check.outputs.changed == 'true'
@@ -53,40 +54,122 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-signal-deps-
 
-      - name: Verify Rust workspace (clippy & tests)
+      - name: Verify Rust workspace (fmt, clippy, test)
         if: steps.check.outputs.changed == 'true'
-        id: verify
+        id: rust_verify
         continue-on-error: true
         working-directory: rust
         run: |
+          cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Create or update Pull Request
+      - name: Bump patch version for release
+        if: steps.check.outputs.changed == 'true' && steps.rust_verify.outcome == 'success'
+        id: bump
+        run: python3 tools/update-signal-deps.py --bump-version
+
+      - name: Setup Java 17
+        if: steps.check.outputs.changed == 'true' && steps.rust_verify.outcome == 'success'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.10.2
+        if: steps.check.outputs.changed == 'true' && steps.rust_verify.outcome == 'success'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Install Android NDK 27.1.12297006
+        if: steps.check.outputs.changed == 'true' && steps.rust_verify.outcome == 'success'
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.1.12297006" "build-tools;34.0.0" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
+
+      - name: Cache boltffi binary
+        if: steps.check.outputs.changed == 'true' && steps.rust_verify.outcome == 'success'
+        id: boltffi_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/boltffi
+          key: ${{ runner.os }}-boltffi-0.32.1
+
+      - name: Install boltffi 0.32.1
+        if: steps.check.outputs.changed == 'true' && steps.rust_verify.outcome == 'success' && steps.boltffi_cache.outputs.cache-hit != 'true'
+        run: cargo install boltffi_cli --version 0.32.1 --locked
+
+      - name: Build & sign Android release APK
+        if: steps.check.outputs.changed == 'true' && steps.rust_verify.outcome == 'success'
+        id: apk_build
+        continue-on-error: true
+        env:
+          STILL_KEYSTORE_B64: ${{ secrets.STILL_KEYSTORE_B64 }}
+          STILL_KEYSTORE_ALIAS: ${{ secrets.STILL_KEYSTORE_ALIAS }}
+          STILL_KEYSTORE_PASSWORD: ${{ secrets.STILL_KEYSTORE_PASSWORD }}
+          STILL_SIGNING_LINEAGE_B64: ${{ secrets.STILL_SIGNING_LINEAGE_B64 }}
+        run: |
+          if [ -z "$STILL_KEYSTORE_B64" ] || [ -z "$STILL_KEYSTORE_PASSWORD" ]; then
+            echo "Release signing secrets are not configured." >&2
+            exit 1
+          fi
+          printf '%s' "$STILL_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          LINEAGE_LINE=""
+          if [ -n "$STILL_SIGNING_LINEAGE_B64" ]; then
+            printf '%s' "$STILL_SIGNING_LINEAGE_B64" | base64 -d > "$RUNNER_TEMP/release.lineage"
+            LINEAGE_LINE="still.signing.lineage=$RUNNER_TEMP/release.lineage"
+          fi
+          cat > local.properties <<EOF
+          sdk.dir=$ANDROID_HOME
+          still.keystore.path=$RUNNER_TEMP/release.keystore
+          still.keystore.alias=${STILL_KEYSTORE_ALIAS:-still}
+          still.keystore.password=$STILL_KEYSTORE_PASSWORD
+          ${LINEAGE_LINE}
+          EOF
+          ./tools/release-apk.sh
+
+      - name: Clean up temporary signing materials
+        if: always()
+        run: rm -f local.properties "$RUNNER_TEMP/release.keystore" "$RUNNER_TEMP/release.lineage"
+
+      - name: Open PR, auto-merge, and publish release on green build
         if: steps.check.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SUMMARY: ${{ steps.check.outputs.summary }}
-          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          RUST_OUTCOME: ${{ steps.rust_verify.outcome }}
+          APK_OUTCOME: ${{ steps.apk_build.outcome }}
+          VERSION_NAME: ${{ steps.bump.outputs.version_name }}
         run: |
           BRANCH="chore/update-signal-deps"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          ALL_GREEN=false
+          if [ "$RUST_OUTCOME" = "success" ] && [ "$APK_OUTCOME" = "success" ]; then
+            ALL_GREEN=true
+          fi
+
+          # If Android build failed after bumping version, revert the version bump before opening manual-fix PR.
+          if [ "$ALL_GREEN" != "true" ]; then
+            git checkout -- app/build.gradle.kts || true
+          fi
+
           git checkout -B "$BRANCH"
-          git add rust/Cargo.toml rust/Cargo.lock signal-bridge/build.gradle.kts rust/crates/still-signal/src/env.rs
+          git add rust/Cargo.toml rust/Cargo.lock signal-bridge/build.gradle.kts rust/crates/still-signal/src/env.rs app/build.gradle.kts
 
           if git diff --cached --quiet; then
             echo "No staged changes after update."
             exit 0
           fi
 
-          if [ "$VERIFY_OUTCOME" = "success" ]; then
-            TITLE="chore: update Signal dependencies"
-            STATUS_LINE="Rust \`cargo clippy\` and \`cargo test --workspace\` passed."
+          if [ "$ALL_GREEN" = "true" ]; then
+            TITLE="chore: update Signal dependencies (v${VERSION_NAME})"
+            STATUS_LINE="Rust \`fmt\`/\`clippy\`/\`test\` and signed Android release APK (\`still-${VERSION_NAME}.apk\`) passed."
           else
             TITLE="chore: update Signal dependencies [needs manual fix]"
-            STATUS_LINE="Rust \`cargo clippy\` / \`cargo test\` failed (likely an upstream \`libsignal\` API change) — see the workflow run logs."
+            STATUS_LINE="Verification failed (rust=${RUST_OUTCOME}, apk=${APK_OUTCOME}) — see workflow run logs."
           fi
 
           git commit -m "$TITLE"
@@ -99,13 +182,36 @@ jobs:
 
           ### Verification
           - ${STATUS_LINE}
-          - Remember to run \`./tools/release-apk.sh\` and smoke-test on device before tagging a release.
           EOF
           )
 
-          EXISTING=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
-          if [ -n "$EXISTING" ]; then
-            gh pr edit "$EXISTING" --title "$TITLE" --body "$BODY"
+          PR_NUM=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$PR_NUM" ]; then
+            gh pr edit "$PR_NUM" --title "$TITLE" --body "$BODY"
           else
-            gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY"
+            PR_URL=$(gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY")
+            PR_NUM=$(basename "$PR_URL")
+          fi
+
+          if [ "$ALL_GREEN" = "true" ]; then
+            gh pr merge "$PR_NUM" --squash --delete-branch
+            git fetch origin main
+            TAG="v${VERSION_NAME}"
+            APK="dist/still-${VERSION_NAME}.apk"
+            SHA=$(sha256sum "$APK" | awk '{print $1}')
+            git tag -a "$TAG" origin/main -m "Still ${VERSION_NAME}"
+            git push origin "$TAG"
+
+            REL_NOTES=$(cat <<EOF
+          Automated Signal dependency update release (**Still ${VERSION_NAME}**):
+
+          ${SUMMARY}
+
+          ### APK Verification
+          - File: \`still-${VERSION_NAME}.apk\`
+          - SHA-256: \`${SHA}\`
+          - Signed with APK Signature Scheme v3 + key rotation lineage.
+          EOF
+          )
+            gh release create "$TAG" "$APK" --title "Still ${VERSION_NAME}" --notes "$REL_NOTES"
           fi
