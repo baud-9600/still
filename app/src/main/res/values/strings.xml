@@ -38,4 +38,11 @@
     <string name="app_link_device">Link this device?</string>
     <string name="app_link_warning">It will read every message and can write as you. Only link a device you hold.</string>
     <string name="app_link">Link</string>
+    <string name="app_signed_out">Signed out by Signal. Link again.</string>
+    <string name="app_signal_version_unsupported">Signal no longer accepts this version. Still must be updated.</string>
+    <string name="app_not_a_link_code">That is not a Signal link code.</string>
+    <string name="app_no_room_for_another_device">Signal has no room for another device.</string>
+    <string name="app_only_main_device_can_link">Only the main device can link another device.</string>
+    <string name="app_linking_failed">Linking failed.</string>
+    <string name="app_linking_failed_reason">Linking failed (%1$s).</string>
 </resources>

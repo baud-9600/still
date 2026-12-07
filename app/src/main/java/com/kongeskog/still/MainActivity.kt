@@ -24,6 +24,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import com.mudita.mmd.ThemeMMD
+import com.kongeskog.still.bridge.LinkDeviceResult
 import com.kongeskog.still.bridge.LinkState
 import com.kongeskog.still.bridge.SignalClient
 import com.kongeskog.still.bridge.Spike
@@ -485,12 +486,21 @@ class MainActivity : ComponentActivity() {
                     scope.launch {
                         val outcome = client.linkDevice(code)
                         busy = false
-                        if (outcome == null) {
+                        if (outcome == LinkDeviceResult.Linked) {
                             linkOutcome = getString(R.string.app_device_linked)
                             devicesVersion++
                             pop()
                         } else {
-                            error = outcome
+                            error = when (outcome) {
+                                LinkDeviceResult.BadCode -> getString(R.string.app_not_a_link_code)
+                                LinkDeviceResult.LimitReached -> getString(R.string.app_no_room_for_another_device)
+                                LinkDeviceResult.NotPrimary -> getString(R.string.app_only_main_device_can_link)
+                                LinkDeviceResult.NotConnected -> getString(R.string.app_not_connected)
+                                is LinkDeviceResult.Failed ->
+                                    if (outcome.reason.isBlank()) getString(R.string.app_linking_failed)
+                                    else getString(R.string.app_linking_failed_reason, outcome.reason)
+                                LinkDeviceResult.Linked -> ""
+                            }
                         }
                     }
                 }
@@ -891,6 +901,9 @@ class MainActivity : ComponentActivity() {
         "Connected" -> getString(R.string.app_connected)
         "Connecting…" -> getString(R.string.app_connecting)
         "Not connected" -> getString(R.string.app_not_connected)
+        "Signed out by Signal. Link again." -> getString(R.string.app_signed_out)
+        "Signal no longer accepts this version. Still needs updating." ->
+            getString(R.string.app_signal_version_unsupported)
         else -> state
     }
 

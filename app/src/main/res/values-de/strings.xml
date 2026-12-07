@@ -38,4 +38,11 @@
     <string name="app_link_device">Dieses Gerät koppeln?</string>
     <string name="app_link_warning">Es liest alle Nachrichten und kann in deinem Namen schreiben. Koppele nur ein Gerät, das dir gehört.</string>
     <string name="app_link">Koppeln</string>
+    <string name="app_signed_out">Von Signal abgemeldet. Bitte erneut koppeln.</string>
+    <string name="app_signal_version_unsupported">Signal akzeptiert diese Version nicht mehr. Still muss aktualisiert werden.</string>
+    <string name="app_not_a_link_code">Das ist kein Signal-Kopplungscode.</string>
+    <string name="app_no_room_for_another_device">Signal hat keinen Platz für ein weiteres Gerät.</string>
+    <string name="app_only_main_device_can_link">Nur das Hauptgerät kann ein weiteres Gerät koppeln.</string>
+    <string name="app_linking_failed">Koppeln fehlgeschlagen.</string>
+    <string name="app_linking_failed_reason">Koppeln fehlgeschlagen (%1$s).</string>
 </resources>

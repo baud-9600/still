@@ -45,6 +45,16 @@ sealed interface LinkState {
     data class Failed(val reason: String) : LinkState
 }
 
+/** Outcome of adding another device; the UI turns this into localized text. */
+sealed interface LinkDeviceResult {
+    data object Linked : LinkDeviceResult
+    data object BadCode : LinkDeviceResult
+    data object LimitReached : LinkDeviceResult
+    data object NotPrimary : LinkDeviceResult
+    data object NotConnected : LinkDeviceResult
+    data class Failed(val reason: String) : LinkDeviceResult
+}
+
 data class ThreadSummary(
     val id: Long, val title: String, val snippet: String, val time: Long,
     val unread: Int, val isGroup: Boolean, val isSelf: Boolean,
@@ -358,21 +368,21 @@ class SignalClient private constructor(private val context: Context) {
 
     /**
      * Adds the device named by a scanned `sgnl://linkdevice` code, from this phone as the
-     * account's main device. Returns null on success, otherwise a reason to show.
+     * account's main device.
      */
-    suspend fun linkDevice(code: String): String? = withContext(Dispatchers.IO) {
+    suspend fun linkDevice(code: String): LinkDeviceResult = withContext(Dispatchers.IO) {
         try {
             when (val outcome = core().linkOtherDevice(code)) {
-                FfiLinkDeviceOutcome.Linked -> null
-                FfiLinkDeviceOutcome.BadCode -> "That is not a Signal link code."
-                FfiLinkDeviceOutcome.LimitReached -> "Signal has no room for another device."
-                FfiLinkDeviceOutcome.NotPrimary -> "Only the main device can link another device."
-                FfiLinkDeviceOutcome.NotConnected -> "Not connected."
-                is FfiLinkDeviceOutcome.Failed -> "Linking failed (${outcome.reason})."
+                FfiLinkDeviceOutcome.Linked -> LinkDeviceResult.Linked
+                FfiLinkDeviceOutcome.BadCode -> LinkDeviceResult.BadCode
+                FfiLinkDeviceOutcome.LimitReached -> LinkDeviceResult.LimitReached
+                FfiLinkDeviceOutcome.NotPrimary -> LinkDeviceResult.NotPrimary
+                FfiLinkDeviceOutcome.NotConnected -> LinkDeviceResult.NotConnected
+                is FfiLinkDeviceOutcome.Failed -> LinkDeviceResult.Failed(outcome.reason)
             }
         } catch (e: Exception) {
             Log.w("StillLink", "Linking another device failed: ${e.javaClass.simpleName}")
-            "Linking failed."
+            LinkDeviceResult.Failed("")
         }
     }
 
