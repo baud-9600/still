@@ -55,6 +55,9 @@ class DemoActivity : ComponentActivity() {
             override fun typingIndicators(on: Boolean) = Unit
             override fun notifications(on: Boolean) = Unit
             override fun preview(choice: Int) = Unit
+            override fun ringtoneDefault() = Unit
+            override fun ringtoneSilent() = Unit
+            override fun ringtoneSystem(uri: String, title: String) = Unit
             override fun enterSends(on: Boolean) = Unit
             override fun largeText(on: Boolean) = Unit
             override fun checks() = Unit
