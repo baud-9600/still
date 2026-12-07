@@ -297,9 +297,8 @@ fun SettingsScreen(page: SettingsPage, state: SettingsUi, actions: SettingsActio
                     ListRow(
                         if (state.devicesRefreshing) stringResource(R.string.refreshing) else stringResource(R.string.refresh),
                         state.devicesUpdatedAt?.let { stringResource(R.string.updated_at, it) },
-                    ) {
-                        if (!state.devicesRefreshing) actions.refreshDevices()
-                    }
+                        onClick = { if (!state.devicesRefreshing) actions.refreshDevices() },
+                    )
                     state.deviceStatus?.let { ListRow(stringResource(R.string.last_result), it) }
                     val devices = state.devices
                     when {
@@ -310,16 +309,19 @@ fun SettingsScreen(page: SettingsPage, state: SettingsUi, actions: SettingsActio
                             val label = d.name.ifBlank { stringResource(R.string.unnamed_device) }
                             ListRow(label, stringResource(R.string.last_active, d.lastSeen))
                             val removing = confirmingRemoveId == d.id
-                            ListRow(if (removing) stringResource(R.string.tap_again_to_remove) else stringResource(R.string.remove_device, label)) {
-                                if (!state.deviceBusy) {
-                                    if (removing) {
-                                        confirmingRemoveId = null
-                                        actions.removeDevice(d.id)
-                                    } else {
-                                        confirmingRemoveId = d.id
+                            ListRow(
+                                if (removing) stringResource(R.string.tap_again_to_remove) else stringResource(R.string.remove_device, label),
+                                onClick = {
+                                    if (!state.deviceBusy) {
+                                        if (removing) {
+                                            confirmingRemoveId = null
+                                            actions.removeDevice(d.id)
+                                        } else {
+                                            confirmingRemoveId = d.id
+                                        }
                                     }
-                                }
-                            }
+                                },
+                            )
                         }
                     }
                 }
