@@ -31,6 +31,7 @@ use still_signal::provisioning::{
     SignedPreKeyEntity, build_link_uri, decrypt_device_name, decrypt_provision_envelope,
     encrypt_device_name, encrypt_provision_envelope, fetch_linked_devices, fetch_provisioning_code,
     parse_link_uri, register_secondary_device, remove_linked_device, send_provisioning_message,
+    wait_for_linked_device,
 };
 use still_signal::transport::SignalTransport;
 use still_store::account::{AccountDao, keys};
@@ -533,6 +534,8 @@ pub enum LinkDeviceOutcome {
 
 const PRIMARY_DEVICE_ID: u32 = 1;
 const DEVICE_LIMIT_STATUS: u16 = 411;
+/// How long the primary waits for the new device to register after the envelope is sent.
+const LINK_WAIT_SECS: u64 = 20;
 
 /// Fetches all other devices attached to this account and decrypts their names.
 pub async fn list_linked_devices(
@@ -732,7 +735,7 @@ pub async fn link_other_device(
         return outcome;
     }
 
-    let code = match fetch_provisioning_code(auth_ws).await {
+    let provisioning = match fetch_provisioning_code(auth_ws).await {
         Ok(code) => code,
         Err(SignalError::HttpStatus { status, .. }) if status == DEVICE_LIMIT_STATUS => {
             return LinkDeviceOutcome::LimitReached;
@@ -743,7 +746,7 @@ pub async fn link_other_device(
         Err(_) => return LinkDeviceOutcome::Failed("network".into()),
     };
 
-    let msg = match build_primary_provision_message(store, code) {
+    let msg = match build_primary_provision_message(store, provisioning.code) {
         Ok(m) => m,
         Err(outcome) => return outcome,
     };
@@ -754,7 +757,20 @@ pub async fn link_other_device(
     };
 
     match send_provisioning_message(auth_ws, &device_identifier, &envelope).await {
-        Ok(()) => LinkDeviceOutcome::Linked,
+        Ok(()) => {
+            // The message is only half of it: the new device still has to register. Waiting
+            // here means the device list is already up to date when the screen returns.
+            if let Some(token) = provisioning.token_identifier.as_deref() {
+                match wait_for_linked_device(auth_ws, token, LINK_WAIT_SECS).await {
+                    Ok(true) => log::info!("New device finished linking"),
+                    Ok(false) => {
+                        log::info!("New device did not finish linking before the wait ended")
+                    }
+                    Err(e) => log::warn!("Waiting for the new device failed: {e}"),
+                }
+            }
+            LinkDeviceOutcome::Linked
+        }
         Err(SignalError::HttpStatus { status, .. }) if status == DEVICE_LIMIT_STATUS => {
             LinkDeviceOutcome::LimitReached
         }

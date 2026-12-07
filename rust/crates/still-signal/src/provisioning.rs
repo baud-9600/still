@@ -13,7 +13,7 @@ use base64::engine::general_purpose::{
 use bytes::Bytes;
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as _, Mac as _};
-use http::{HeaderMap, HeaderValue, Method};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use libsignal_core::{Aci, DeviceId};
 use libsignal_net::chat::ChatConnection;
 use libsignal_net_chat::api::Auth;
@@ -422,6 +422,9 @@ struct LegacyDeviceEntry {
 #[serde(rename_all = "camelCase")]
 struct ProvisioningCodeResponse {
     verification_code: String,
+    /// Absent on servers older than the long-poll endpoint; the link still works.
+    #[serde(default)]
+    token_identifier: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -542,8 +545,14 @@ pub async fn remove_linked_device(auth_ws: &ChatConnection, device_id: DeviceId)
     Ok(())
 }
 
+/// A provisioning code and the identifier used to wait for the new device.
+pub struct ProvisioningCode {
+    pub code: String,
+    pub token_identifier: Option<String>,
+}
+
 /// Requests a one-time provisioning verification code from the primary device (`GET /v1/devices/provisioning/code`).
-pub async fn fetch_provisioning_code(auth_ws: &ChatConnection) -> Result<String> {
+pub async fn fetch_provisioning_code(auth_ws: &ChatConnection) -> Result<ProvisioningCode> {
     let reply = SignalTransport::ws_request(
         auth_ws,
         Method::GET,
@@ -561,7 +570,38 @@ pub async fn fetch_provisioning_code(auth_ws: &ChatConnection) -> Result<String>
             "empty provisioning verification code".into(),
         ));
     }
-    Ok(parsed.verification_code)
+    Ok(ProvisioningCode {
+        code: parsed.verification_code,
+        token_identifier: parsed.token_identifier,
+    })
+}
+
+/// Waits until the new device has finished linking (`GET /v1/devices/wait_for_linked_device/{id}`).
+/// The server answers 204 when the timeout passes without a device, 200 once one is linked.
+pub async fn wait_for_linked_device(
+    auth_ws: &ChatConnection,
+    token_identifier: &str,
+    timeout_secs: u64,
+) -> Result<bool> {
+    let path = format!(
+        "/v1/devices/wait_for_linked_device/{}?timeout={}",
+        encode_path_segment(token_identifier),
+        timeout_secs
+    );
+    let reply = SignalTransport::ws_request(
+        auth_ws,
+        Method::GET,
+        &path,
+        HeaderMap::new(),
+        None,
+        Duration::from_secs(timeout_secs + 15),
+    )
+    .await?;
+    if reply.status == StatusCode::NO_CONTENT {
+        return Ok(false);
+    }
+    reply.ensure_success("/v1/devices/wait_for_linked_device")?;
+    Ok(true)
 }
 
 /// Delivers an encrypted [`ProvisionEnvelope`] to a waiting secondary device (`PUT /v1/provisioning/{id}`).
