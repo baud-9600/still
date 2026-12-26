@@ -1,5 +1,6 @@
 # Still
 
+[![Open Weights Endorsed](https://kongeskog.github.io/boycott-claude/badges/open-weights-endorsed.svg)](https://kongeskog.github.io/boycott-claude/) [![Built Without Claude](https://kongeskog.github.io/boycott-claude/badges/no-claude.svg)](https://kongeskog.github.io/boycott-claude/)
 A Signal client for the Mudita Kompakt,
 designed for its E Ink screen. It talks to the real Signal service, so you keep your number
 and your contacts keep using Signal as before.
